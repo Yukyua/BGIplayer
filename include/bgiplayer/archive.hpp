@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bgiplayer/resource_integrity.hpp"
+#include "bgiplayer/archive_read_memo.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -36,6 +37,7 @@ public:
 
     std::vector<uint8_t> read_raw(const ArchiveEntry& entry) const;
     std::vector<uint8_t> read(const ArchiveEntry& entry) const;
+    ArchiveReadResult read_identified(const ArchiveEntry& entry) const;
     std::vector<uint8_t> read(std::string_view name) const;
 
 private:
@@ -63,6 +65,7 @@ public:
     [[nodiscard]] uint32_t file_size(std::string_view archive,
                                      std::string_view name) const;
     std::vector<uint8_t> read(std::string_view archive, std::string_view name) const;
+    ArchiveReadResult read_identified(std::string_view archive,std::string_view name) const;
     std::optional<ResourceIntegrityData> read_integrity_data(
         std::string_view archive, std::string_view name) const;
     void register_composite_archive(std::string_view name,

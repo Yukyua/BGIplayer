@@ -4,6 +4,7 @@
 #include "bgiplayer/resource_integrity.hpp"
 #include "bgiplayer/media_source.hpp"
 #include "bgiplayer/bitmap_resource_memo.hpp"
+#include "bgiplayer/archive_read_memo.hpp"
 #include "bgiplayer/pixel_buffer.hpp"
 
 #include "bgiplayer/window_policy.hpp"
@@ -387,6 +388,13 @@ public:
     using ResourceLoader =
         std::function<std::vector<uint8_t>(std::string_view,
                                            std::string_view)>;
+    struct IdentifiedResourceLoader {
+        ResourceLoader read;
+        std::function<ArchiveReadResult(std::string_view,std::string_view)> identified;
+        std::vector<uint8_t> operator()(std::string_view archive,std::string_view path) const {
+            return read(archive,path);
+        }
+    };
     using FileEnumerator =
         std::function<std::vector<std::string>(std::string_view, bool,
                                                std::size_t)>;
@@ -6571,12 +6579,17 @@ public:
                               std::string resource) {
         const bool profile=debug_trace(DebugTrace::GpuFrames);
         const auto start=profile?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-        std::vector<uint8_t> data = read_resource(archive, resource);
+        std::vector<uint8_t> data;
+        std::optional<BitmapResourceMemoKey> identity;
+        if(const auto* provider=resource_loader_.target<IdentifiedResourceLoader>();provider && provider->identified) {
+            auto result=provider->identified(archive,resource);
+            data=std::move(result.bytes);identity=std::move(result.identity);
+        } else data=read_resource(archive,resource);
         const auto read_end=profile?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
         const auto hits=profile?bitmap_resource_memo_statistics().hits:0;
         const auto bytes=data.size();
         const bool result=load_bitmap_resource_data(
-            type, std::move(archive), std::move(resource), std::move(data));
+            type, std::move(archive), std::move(resource), std::move(data),identity);
         if(profile)trace_bitmap_resource_preparation(type,bytes,bitmap_resource_memo_statistics().hits>hits,result,
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(read_end-start).count()),
             static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-read_end).count()));
@@ -6584,7 +6597,7 @@ public:
     }
     bool load_bitmap_resource_data(
         uint32_t type, std::string archive, std::string resource,
-        std::vector<uint8_t> data) {
+        std::vector<uint8_t> data,std::optional<BitmapResourceMemoKey> identity={}) {
         const bool profile=debug_trace(DebugTrace::GpuFrames);
         auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto encoded_bytes=data.size();
@@ -6612,7 +6625,10 @@ public:
         if(!memo_enabled)clear_bitmap_resource_memo();
         if (memo_enabled && (compressed || data.size() >= 65536U)) {
             try {
-                memo_key=bitmap_resource_memo_key(data,compact_64_opcodes_);
+                if(identity && identity->encoded_bytes==data.size() &&
+                        identity->strict==(content_check_level()==CheckLevel::Strict)) {
+                    memo_key=*identity;memo_key->pe64=compact_64_opcodes_;
+                } else memo_key=bitmap_resource_memo_key(data,compact_64_opcodes_);
                 memo_hit=find_bitmap_resource_memo(*memo_key);
             } catch(const std::exception&) {
                 // Host memo allocation failure must not turn a loadable

@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -11,6 +12,14 @@
 #include <vector>
 
 namespace bgiplayer::host_files {
+
+// Optional host cache proof. Versions are offered only when the local host
+// supplies reliable write/replace notifications; no timestamp-only fallback.
+struct ReadVersion {
+    uint64_t identity=0,generation=0;
+    bool operator==(const ReadVersion&) const = default;
+};
+std::optional<ReadVersion> read_version(const std::filesystem::path& path);
 
 // Engine-visible paths are Windows paths. Host paths passed to I/O below
 // are already resolved; archive lookup order and VM status codes live above

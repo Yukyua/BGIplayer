@@ -3,6 +3,7 @@
 #include "bgiplayer/gpu_exact_pixel_ops.hpp"
 #include "bgiplayer/gpu_pixel_cache.hpp"
 #include "bgiplayer/layer_composite.hpp"
+#include "bgiplayer/pixel_layer_chain.hpp"
 #include "bgiplayer/debug.hpp"
 #include "bgiplayer/sprite_scaled_alpha.hpp"
 #include "bgiplayer/sprite_crossfade.hpp"
@@ -233,6 +234,21 @@ std::shared_ptr<GpuPixelStorage> compose_host_resident_transfer(const PixelTrans
     return result;
 }
 std::shared_ptr<GpuPixelStorage> compose_host_resident_layer(const LayerCompositePixels& p,std::shared_ptr<GpuPixelStorage> destination) {
+    if(destination && choose_gpu(destination->size()/4,65536) &&
+        cacheable_resident_views(p.destination,p.source,destination,p.source_storage) &&
+        p.source.format==2 && original_corrections(p.reciprocal_corrections)) {
+        const std::array inputs{p.source_storage,destination};
+        const auto arguments=resident_view_arguments(p.destination,p.source);
+        // Keep lazy values separate from their concrete evaluator's cache:
+        // evaluating one node must never look itself up as its own result.
+        if(auto cached=find_gpu_pixel_cache("resident_layer/deferred/v1",inputs,arguments))return cached;
+        if(auto deferred=deferred_host_layer(p,destination)) {
+            store_gpu_pixel_cache("resident_layer/deferred/v1",inputs,arguments,deferred);return deferred;
+        }
+    }
+    return compose_host_resident_layer_immediate(p,std::move(destination));
+}
+std::shared_ptr<GpuPixelStorage> compose_host_resident_layer_immediate(const LayerCompositePixels& p,std::shared_ptr<GpuPixelStorage> destination) {
     if(!destination || !choose_gpu(destination->size()/4,65536))return {};
     const bool memo=cacheable_resident_views(p.destination,p.source,destination,p.source_storage) &&
         p.source.format==2 && original_corrections(p.reciprocal_corrections);

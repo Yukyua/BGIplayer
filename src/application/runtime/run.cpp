@@ -437,7 +437,8 @@ int run(const Options& options) {
     vm.set_resource_integrity_provider([&archives](std::string_view archive,std::string_view name){
         return archives.read_integrity_data(archive,name);
     });
-    vm.set_resource_loader(
+    VM::IdentifiedResourceLoader resource_provider;
+    resource_provider.read=
         [&archives, &options, &vm](std::string_view prefix,
                                    std::string_view path)
             -> std::vector<uint8_t> {
@@ -462,7 +463,15 @@ int run(const Options& options) {
                 }
             }
             throw Error("resource not found: " + std::string(path));
-        });
+        };
+    resource_provider.identified=[&archives,&options,read=resource_provider.read](std::string_view prefix,std::string_view path) {
+        if(options.trace_startup || options.trace_title)return ArchiveReadResult{read(prefix,path),{}};
+        if(!prefix.empty())return archives.read_identified(prefix,path);
+        for(const auto& archive:archives.archives())
+            if(const auto* entry=archive.find(path))return archive.read_identified(*entry);
+        throw Error("resource not found: "+std::string(path));
+    };
+    vm.set_resource_loader(std::move(resource_provider));
     if (options.trace_title) {
     vm.set_resource_load_trace_handler(
         [trace = options.trace_title](

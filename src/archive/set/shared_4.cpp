@@ -5,14 +5,17 @@
 
 namespace bgiplayer {
 std::vector<uint8_t> Archive::read(const ArchiveEntry& entry) const {
+    return read_identified(entry).bytes;
+}
+ArchiveReadResult Archive::read_identified(const ArchiveEntry& entry) const {
     if (translation_patch_) {
         if (const auto* replacement = translation_patch_->find(path_.filename().string(), entry.name))
-            return replacement->replacement;
+            return {replacement->replacement,{}};
     }
-    auto payload = read_raw(entry);
-    if (is_dsc(payload)) {
-        return decode_archive_resource(payload);
-    }
-    return payload;
+    return read_archive_memo(path_,data_start_+entry.offset,entry.size,[&](bool guarded) {
+        auto payload=read_raw(entry);
+        if(is_dsc(payload))return guarded?dsc_decode(payload):decode_archive_resource(payload);
+        return payload;
+    });
 }
 }  // namespace bgiplayer
