@@ -110,13 +110,18 @@ public:
     [[nodiscard]] std::span<const uint8_t> active_code() const {
         return active_code_;
     }
-    [[nodiscard]] std::span<uint8_t> frame() { return frame_; }
+    [[nodiscard]] std::span<uint8_t> frame() {
+        global_frame_written_size_ = frame_.size();
+        return frame_;
+    }
     [[nodiscard]] std::span<const uint8_t> frame() const { return frame_; }
     void replace_global_frame(std::vector<uint8_t> data) {
         frame_ = std::move(data);
+        global_frame_written_size_ = frame_.size();
     }
     void clear_resize_global_frame(std::size_t size) {
         frame_.assign(size, 0);
+        global_frame_written_size_ = 0;
     }
     void swap_thread_frame(std::vector<uint8_t>& frame) {
         local_frame_.swap(frame);
@@ -234,6 +239,7 @@ private:
     uint32_t active_code_base_ = 0;
     std::vector<CodeRegion> code_fallbacks_;
     std::vector<uint8_t> frame_;
+    std::size_t global_frame_written_size_ = 0; // host scan bound, not VM state
     std::vector<uint8_t> local_frame_;
     std::map<uint32_t, std::vector<uint8_t>> heap_allocations_;
     std::map<std::size_t,
@@ -4185,7 +4191,7 @@ public:
     }
     void set_sprite_draw_enabled(uint32_t handle, uint32_t enabled) {
         sprites_[handle].draw_enabled = enabled;
-        set_base_draw_enabled(handle, enabled);
+        set_display_object_enabled(handle, enabled);
     }
     bool compose_single_bitmap_sprite(uint32_t destination, uint32_t handle);
     uint32_t set_sprite_bitmap(uint32_t handle, uint32_t bitmap) {
@@ -4872,6 +4878,9 @@ public:
             ? next_bitmap_token_++ : previous;
     }
     void install_allocated_graphics_surface(uint32_t bitmap, GraphicsSurface surface) {
+        // AC2 00408E60 ->00408DC0 resets metadata only for an occupied slot.
+        // Empty descriptors may have aux values set before their first load.
+        if (graphics_surfaces_.count(bitmap) != 0) bitmap_aux_values_.erase(bitmap);
         surface.allocation_token = allocate_bitmap_token(bitmap);
         graphics_surfaces_[bitmap] = std::move(surface);
     }
@@ -5175,7 +5184,7 @@ public:
             return false;
         }
         const uint32_t token = allocate_bitmap_token(type);
-        graphics_surfaces_.erase(type);
+        if (graphics_surfaces_.erase(type) != 0) bitmap_aux_values_.erase(type);
         if (format > 7U) {
             return false;
         }
@@ -6186,7 +6195,10 @@ public:
         if (source == graphics_surfaces_.end()) {
             return 2;
         }
-        const auto mask = graphics_surfaces_.find(mask_type);
+        // 00408FC0 resolves public bitmap descriptors only. Private glyph
+        // surfaces in the host map cannot turn an invalid optional ID into a mask.
+        const auto mask = mask_type < 0x4000U ? graphics_surfaces_.find(mask_type)
+                                             : graphics_surfaces_.end();
         GraphicsSurface& destination_surface = destination->second;
         if (!materialize_graphics_pixels(destination_surface)) {
             return 7;
@@ -6441,11 +6453,12 @@ public:
         return graphics_surfaces_;
     }
     bool release_graphics_surface(uint32_t type) {
-        return graphics_surfaces_.erase(type) != 0;
+        const bool released = graphics_surfaces_.erase(type) != 0;
+        if (released) bitmap_aux_values_.erase(type);
+        return released;
     }
     uint32_t release_graphics_texture(uint32_t type) {
-        const bool released_surface =
-            graphics_surfaces_.erase(type) != 0;
+        const bool released_surface = release_graphics_surface(type);
         const bool released_movie =
             movie_slots_.erase(type) != 0;
         return released_surface || released_movie ? 0U
@@ -6569,8 +6582,6 @@ public:
         install_allocated_graphics_surface(type, std::move(surface));
         if (has_aux) {
             bitmap_aux_values_[type] = {aux_first, aux_second};
-        } else {
-            bitmap_aux_values_.erase(type);
         }
         display_dirty_ = true;
         return true;
@@ -6601,6 +6612,13 @@ public:
         const bool profile=debug_trace(DebugTrace::GpuFrames);
         auto phase_start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto encoded_bytes=data.size();
+        const bool compressed = data.size() >= 15U &&
+            std::string_view(reinterpret_cast<const char*>(data.data()), 15U)
+                .starts_with("CompressedBG_");
+        std::optional<std::pair<uint32_t,uint32_t>> file_aux;
+        if (!compressed && data.size() >= 16U && data[10] == 1U && data[11] == 0U)
+            file_aux = std::pair{uint32_t(data[12]) | (uint32_t(data[13]) << 8U),
+                                 uint32_t(data[14]) | (uint32_t(data[15]) << 8U)};
         std::array<uint64_t,7> phases{};
         bool hit=false;
         const auto mark_phase=[&](size_t phase) {
@@ -6610,15 +6628,15 @@ public:
             phase_start=now;
         };
         const auto finish=[&](bool success) {
+            // AC2 004028E0 ->00409130 installs the optional raw-header
+            // origin after descriptor allocation, including host memo hits.
+            if (success && file_aux) bitmap_aux_values_[type] = *file_aux;
             if(profile) {
                 mark_phase(6);
                 trace_bitmap_resource_prepare_detail(type,encoded_bytes,hit,success,phases);
             }
             return success;
         };
-        const bool compressed = data.size() >= 15U &&
-            std::string_view(reinterpret_cast<const char*>(data.data()), 15U)
-                .starts_with("CompressedBG_");
         std::optional<BitmapResourceMemoKey> memo_key;
         std::optional<BitmapResourceMemoValue> memo_hit;
         const bool memo_enabled=bitmap_resource_memo_enabled();
@@ -7519,7 +7537,7 @@ public:
     }
     bool set_bitmap_aux_values(uint32_t bitmap, uint32_t first,
                                uint32_t second) {
-        if (graphics_surfaces_.count(bitmap) == 0) {
+        if (bitmap >= 0x4000U) {
             return false;
         }
         bitmap_aux_values_[bitmap] = {first, second};
@@ -7527,9 +7545,12 @@ public:
     }
     [[nodiscard]] std::optional<std::pair<uint32_t, uint32_t>>
     bitmap_aux_values(uint32_t bitmap) const {
+        // AC2 00408F90/00402A20 query descriptors, including empty slots.
+        // Constructor004086C0 initializes +28/+2C to -1, not "not found".
+        if (bitmap >= 0x4000U) return std::nullopt;
         const auto found = bitmap_aux_values_.find(bitmap);
         if (found == bitmap_aux_values_.end()) {
-            return std::nullopt;
+            return std::pair{0xFFFFFFFFU,0xFFFFFFFFU};
         }
         return found->second;
     }
@@ -8197,7 +8218,7 @@ public:
         if (!effector_exists(handle)) return false;
         const bool before = object_draw_visible(handle);
         const bool previous_dirty = display_dirty_;
-        if (!set_base_draw_enabled(handle, enabled)) return false;
+        if (!set_display_object_enabled(handle, enabled)) return false;
         refresh_effector_display_geometry(handle);
         // PE64 84D00 compares effective visibility before/after virtual+08.
         display_dirty_ = previous_dirty || before != object_draw_visible(handle);
@@ -8240,21 +8261,31 @@ public:
         object_attachments_[child] = {
             parent, offset_x, offset_y};
 
-        const auto parent_position =
-            object_absolute_positions_.find(parent);
-        const std::array<uint32_t, 3> base =
-            parent_position == object_absolute_positions_.end()
-                ? std::array<uint32_t, 3>{0, 0, 0}
-                : parent_position->second;
-        const uint32_t x =
-            base[0] + static_cast<uint32_t>(offset_x);
-        const uint32_t y =
-            base[1] + static_cast<uint32_t>(offset_y);
-        if (!set_object_fixed_position(child, x, y, base[2])) {
+        if (!position_attached_display_object(parent, child, offset_x, offset_y)) {
             return 8;
         }
         display_dirty_ = true;
         return 0;
+    }
+    [[nodiscard]] bool object_uses_fixed_attachment_coordinates(uint32_t object) const {
+        // AC2 virtual+70: base00420AF0 returns0; sprite0042E7B0
+        // admits only raw modes5/6. This is independent of field+84.
+        return sprites_.count(object) != 0 &&
+            object_raw_field(object, 0x144U) - 5U <= 1U;
+    }
+    bool position_attached_display_object(uint32_t parent, uint32_t child,
+                                         int32_t offset_x, int32_t offset_y) {
+        // AC2 004206E0: fixed coordinates require BOTH virtual+70 queries.
+        if (object_uses_fixed_attachment_coordinates(parent) &&
+            object_uses_fixed_attachment_coordinates(child)) {
+            const auto fixed = object_absolute_position(parent).value_or(std::array<uint32_t,3>{});
+            return set_object_fixed_position(child, fixed[0] + static_cast<uint32_t>(offset_x),
+                fixed[1] + static_cast<uint32_t>(offset_y), fixed[2]);
+        }
+        const auto position = object_position(parent).value_or(std::pair<int32_t,int32_t>{});
+        return set_object_position(child,
+            static_cast<int32_t>(static_cast<uint32_t>(position.first) + static_cast<uint32_t>(offset_x)),
+            static_cast<int32_t>(static_cast<uint32_t>(position.second) + static_cast<uint32_t>(offset_y)));
     }
     uint32_t detach_display_object(uint32_t parent, uint32_t child) {
         if (!object_exists(parent)) {
@@ -8333,6 +8364,8 @@ public:
         control.scroll_bottom_170 = control.size_y - 1U;
         control_objects_[slot] = control;
         last_created_control_handle_ = 0xF0000000U | slot;
+        object_enabled_[last_created_control_handle_] = 0;
+        object_positions_[last_created_control_handle_] = {control.absolute_x, control.absolute_y};
         return 0;
     }
     [[nodiscard]] uint32_t last_created_control_handle() const {
@@ -8365,6 +8398,8 @@ public:
             return false;
         }
         unregister_control_pointer(handle);
+        object_enabled_.erase(handle);
+        object_positions_.erase(handle);
         control_objects_[control->slot].reset();
         return true;
     }
@@ -8374,12 +8409,17 @@ public:
             return false;
         }
         control->enabled = enabled != 0;
-        // CDspObjKnob::virtual+4 (00426360) forwards to its target.
-        set_base_draw_enabled(control->target, enabled);
-        return true;
+        // AC2 00426DE0 / old00426360: base+14 first, then target virtual+4.
+        object_enabled_[handle] = enabled;
+        if (const auto children=group_children_.find(handle); children!=group_children_.end())
+            for (uint32_t child : children->second) set_display_object_enabled(child,enabled);
+        return set_display_object_enabled(control->target, enabled);
     }
     bool set_control_absolute_position(uint32_t handle, int32_t x,
                                        int32_t y) {
+        return lookup_control(handle) != nullptr && set_object_position(handle, x, y);
+    }
+    bool update_control_target_position(uint32_t handle, int32_t x, int32_t y) {
         ControlObject* control = lookup_control(handle);
         if (control == nullptr) {
             return false;
@@ -8525,8 +8565,8 @@ public:
         window.update_right = static_cast<int32_t>(scaled_width) - 1;
         window.update_bottom = static_cast<int32_t>(scaled_height) - 1;
         window_objects_[handle] = std::move(window);
-        object_enabled_[handle] = 1;
-        object_base_draw_enabled_[handle] = 0;
+        object_enabled_[handle] = 0;
+        object_base_draw_enabled_[handle] = 1;
         object_child_propagation_[handle] = 0;
         object_feature_mask_[handle] = 0xFFFFFFFFU;
         object_absolute_position_dispatch_[handle] = 1;
@@ -9110,8 +9150,10 @@ public:
         if (window == window_objects_.end()) {
             return false;
         }
-        window->second.x = x;
-        window->second.y = y;
+        // AC2 00430CC0 starts with virtual+2C ->00420DF0/00420E10.
+        // Keep the base position read by queries and controllers in sync;
+        // this integer setter does not change the separate fixed coordinates.
+        set_object_position(handle, x, y);
         window->second.blend_mode = blend_mode;
         window->second.transparency = transparency;
         object_raw_fields_[{handle, 0xB0U}] = blend_mode;
@@ -9227,7 +9269,7 @@ public:
             return false;
         }
         window->second.draw_enabled = enabled;
-        set_base_draw_enabled(handle, enabled);
+        set_display_object_enabled(handle, enabled);
         refresh_window_display_geometry(handle);
         display_dirty_ = true;
         return true;
@@ -9369,8 +9411,8 @@ public:
             const uint32_t handle = 0xF1000000U | index;
             if (group_objects_.insert(handle).second) {
                 // 00426090 -> 0041F390: +84 starts1, +14 starts0.
-                object_enabled_[handle] = 1;
-                object_base_draw_enabled_[handle] = 0;
+                object_enabled_[handle] = 0;
+                object_base_draw_enabled_[handle] = 1;
                 object_raw_fields_[{handle, 0x84U}] = 1;
                 object_absolute_positions_[handle] = {0, 0, 0};
                 object_display_classes_[handle] =
@@ -10842,27 +10884,35 @@ public:
                object_raw_field(object, 0xBCU) != 0;
     }
     bool set_display_object_enabled(uint32_t object, uint32_t enabled) {
+        if (lookup_control(object) != nullptr) return set_control_enabled(object,enabled);
         if (!object_exists(object)) {
             return false;
         }
-        object_enabled_[object] = enabled;
-        if (group_objects_.count(object) != 0) {
-            return set_group_enabled(object, enabled);
-        }
-        if (const auto window = window_objects_.find(object);
-            window != window_objects_.end()) {
-            window->second.visible =
-                object_draw_visible(object);
-            update_display_object_geometry(
-                object, window->second.x, window->second.y,
-                window->second.width, window->second.height,
-                window->second.visible);
-        } else if (const auto display =
-                       display_object_states_.find(object);
-                   display != display_object_states_.end()) {
-            display->second.available =
-                object_draw_visible(object);
-        }
+        // AC2 00420A10 / legacy 0041FF30: virtual+4 writes +14 and
+        // visits every linked child, independently of the +8 base gate.
+        std::set<uint32_t> visited;
+        const auto apply = [&](const auto& self, uint32_t current) -> void {
+            if (!visited.insert(current).second) return;
+            object_enabled_[current] = enabled;
+            if (group_objects_.count(current) != 0)
+                group_states_[current].enabled = enabled;
+            if (const auto sprite = sprites_.find(current); sprite != sprites_.end())
+                sprite->second.draw_enabled = enabled;
+            if (const auto window = window_objects_.find(current); window != window_objects_.end())
+                window->second.draw_enabled = enabled;
+            refresh_sprite_display_geometry(current);
+            refresh_window_display_geometry(current);
+            if (const auto display = display_object_states_.find(current);
+                display != display_object_states_.end())
+                display->second.available = object_draw_visible(current);
+            if (const auto landscape = landscape_objects_.find(current);
+                landscape != landscape_objects_.end())
+                landscape->second.visible = object_draw_visible(current);
+            if (const auto children = group_children_.find(current);
+                children != group_children_.end())
+                for (const uint32_t child : children->second) self(self, child);
+        };
+        apply(apply, object);
         display_dirty_ = true;
         return true;
     }
@@ -10872,7 +10922,7 @@ public:
             display_class->second != DisplayObjectClass::CDspObjFilter) {
             return false;
         }
-        return set_base_draw_enabled(object, enabled);
+        return set_display_object_enabled(object, enabled);
     }
     uint32_t clear_filter(uint32_t object, uint32_t field_14c,
                           uint32_t effect, uint32_t query_field) {
@@ -10953,25 +11003,18 @@ public:
             if (!visited.insert(current).second) {
                 return;
             }
+            // AC2 00420920 / legacy 0041FE40 writes +4; each node's
+            // +8 decides whether this independent gate reaches its children.
             object_base_draw_enabled_[current] = enabled;
-            if (const auto window = window_objects_.find(current);
-                window != window_objects_.end()) {
-                window->second.visible =
-                    object_enabled(current) != 0 && enabled != 0 &&
-                    object_visibility_threshold(current) < 0x100U;
-                update_display_object_geometry(
-                    current, window->second.x, window->second.y,
-                    window->second.width, window->second.height,
-                    window->second.visible);
-            } else if (const auto display =
-                           display_object_states_.find(current);
-                       display != display_object_states_.end()) {
-                display->second.available =
-                    object_enabled(current) != 0 && enabled != 0 &&
-                    object_visibility_threshold(current) < 0x100U;
-            }
-            if (object_child_propagation(current) == 0 ||
-                group_objects_.count(current) == 0) {
+            refresh_sprite_display_geometry(current);
+            refresh_window_display_geometry(current);
+            if (const auto display = display_object_states_.find(current);
+                display != display_object_states_.end())
+                display->second.available = object_draw_visible(current);
+            if (const auto landscape = landscape_objects_.find(current);
+                landscape != landscape_objects_.end())
+                landscape->second.visible = object_draw_visible(current);
+            if (object_child_propagation(current) == 0) {
                 return;
             }
             const auto children = group_children_.find(current);
@@ -11059,7 +11102,7 @@ public:
         return found == object_effect_level_.end() ? 0U : found->second;
     }
     bool set_object_position(uint32_t object, int32_t x, int32_t y) {
-        if (!object_exists(object)) {
+        if (!object_exists(object) && lookup_control(object) == nullptr) {
             return false;
         }
         std::set<uint32_t> visited;
@@ -11070,6 +11113,22 @@ public:
                 return;
             }
             object_positions_[current] = {current_x, current_y};
+            // AC2 00420E10 notifies its owner through00421DC0 only for
+            // an explicit move; inherited child moves retain link offsets.
+            if (current == object) {
+                if (const auto owner = object_owners_.find(current); owner != object_owners_.end()) {
+                    const auto parent = object_position(owner->second).value_or(std::pair<int32_t,int32_t>{});
+                    const auto offset = std::pair{
+                        static_cast<int32_t>(static_cast<uint32_t>(current_x) - static_cast<uint32_t>(parent.first)),
+                        static_cast<int32_t>(static_cast<uint32_t>(current_y) - static_cast<uint32_t>(parent.second))};
+                    group_child_offsets_[{owner->second,current}] = offset;
+                    if (const auto attachment = object_attachments_.find(current);
+                        attachment != object_attachments_.end() && attachment->second.parent == owner->second) {
+                        attachment->second.offset_x = offset.first;
+                        attachment->second.offset_y = offset.second;
+                    }
+                }
+            }
             if (const auto sprite = sprites_.find(current);
                 sprite != sprites_.end()) {
                 sprite->second.x = current_x;
@@ -11095,31 +11154,31 @@ public:
             }
             refresh_sprite_display_geometry(current);
             refresh_window_display_geometry(current);
-            if (group_objects_.count(current) == 0) {
-                return;
-            }
             const auto children = group_children_.find(current);
-            if (children == group_children_.end()) {
-                return;
-            }
-            for (const uint32_t child : children->second) {
-                const auto offset = group_child_offsets_.find(
-                    std::make_pair(current, child));
-                int32_t offset_x = 0;
-                int32_t offset_y = 0;
-                if (offset != group_child_offsets_.end()) {
-                    offset_x = offset->second.first;
-                    offset_y = offset->second.second;
+            if (children != group_children_.end()) {
+                for (const uint32_t child : children->second) {
+                    const auto offset = group_child_offsets_.find(
+                        std::make_pair(current, child));
+                    int32_t offset_x = 0;
+                    int32_t offset_y = 0;
+                    if (offset != group_child_offsets_.end()) {
+                        offset_x = offset->second.first;
+                        offset_y = offset->second.second;
+                    }
+                    self(
+                        self, child,
+                        static_cast<int32_t>(
+                            static_cast<uint32_t>(current_x) +
+                            static_cast<uint32_t>(offset_x)),
+                        static_cast<int32_t>(
+                            static_cast<uint32_t>(current_y) +
+                            static_cast<uint32_t>(offset_y)));
                 }
-                self(
-                    self, child,
-                    static_cast<int32_t>(
-                        static_cast<uint32_t>(current_x) +
-                        static_cast<uint32_t>(offset_x)),
-                    static_cast<int32_t>(
-                        static_cast<uint32_t>(current_y) +
-                        static_cast<uint32_t>(offset_y)));
             }
+            // AC2 knob virtual+28 (00426E10) runs the base move, then
+            // repositions its target using the retained interaction offset.
+            if (lookup_control(current) != nullptr)
+                update_control_target_position(current, current_x, current_y);
         };
         apply(apply, object, x, y);
         display_dirty_ = true;
@@ -11904,6 +11963,8 @@ public:
     }
     [[nodiscard]] uint32_t object_raw_field(uint32_t object,
                                             uint32_t offset) const {
+        if (offset == 0x04U) return object_base_draw_enabled(object);
+        if (offset == 0x14U) return object_enabled(object);
         if (offset == 0xBCU) {
             const auto found = object_raw_fields_.find({object, offset});
             return found == object_raw_fields_.end() ? 0x100U
@@ -12601,6 +12662,8 @@ public:
         group_child_offsets_[std::make_pair(group, object)] = {
             static_cast<int32_t>(offset_x),
             static_cast<int32_t>(offset_y)};
+        position_attached_display_object(group, object,
+            static_cast<int32_t>(offset_x), static_cast<int32_t>(offset_y));
         display_dirty_ = true;
         return 0;
     }
@@ -12881,7 +12944,7 @@ public:
         return codec_procedures_;
     }
     struct GroupState {
-        uint32_t enabled = 1;
+        uint32_t enabled = 0;
         int32_t x = 0;
         int32_t y = 0;
         uint32_t priority = 0;
@@ -12890,26 +12953,8 @@ public:
         if (group_objects_.count(group) == 0) {
             return false;
         }
-        // 00449800 dispatches virtual+4 (0041FF30), which writes +14
-        // and visits every +13C child link. +84 is a separate field.
-        std::set<uint32_t> visited;
-        const auto apply = [&](const auto& self, uint32_t object) -> void {
-            if (!visited.insert(object).second) return;
-            object_base_draw_enabled_[object] = enabled;
-            if (group_objects_.count(object) != 0)
-                group_states_[object].enabled = enabled;
-            refresh_sprite_display_geometry(object);
-            refresh_window_display_geometry(object);
-            if (const auto display = display_object_states_.find(object);
-                display != display_object_states_.end())
-                display->second.available = object_draw_visible(object);
-            if (const auto children = group_children_.find(object);
-                children != group_children_.end())
-                for (const uint32_t child : children->second) self(self, child);
-        };
-        apply(apply, group);
-        display_dirty_ = true;
-        return true;
+        // AC2 0044A6F0 / legacy 00449800 dispatches virtual+4 (+14).
+        return set_display_object_enabled(group, enabled);
     }
     bool configure_group(uint32_t group, int32_t x, int32_t y,
                          uint32_t effect) {
@@ -18235,11 +18280,11 @@ public:
             std::map<std::string, std::string> children;
             for (uint32_t child_index = 0;
                  child_index < child_count; ++child_index) {
-                std::string child;
-                if (!read_string(child)) {
+                std::string child, value;
+                if (!read_string(child) || !read_string(value)) {
                     return false;
                 }
-                children[child] = child;
+                children[child] = std::move(value);
             }
             sys1_string_table_[top_key] = std::move(children);
         }
@@ -18248,11 +18293,21 @@ public:
     [[nodiscard]] std::optional<std::string>
     lookup_sys1_string(std::string_view top_key,
                        std::string_view child_key) const {
-        const auto top = sys1_string_table_.find(std::string(top_key));
+        // Original 004A5540 converts both lookup operands to UTF-8 through
+        // 004A0CE0(mode=1). Serialized keys/values themselves remain raw.
+        const auto utf8_key = [](std::string_view key) {
+            const auto encoding = detect_text_encoding(key);
+            if (encoding != TextEncoding::ShiftJis) return std::string(key);
+            std::string result;
+            for (const uint32_t cp : decode_text_code_points(key, encoding))
+                result += encode_code_point(cp, TextEncoding::Utf8);
+            return result;
+        };
+        const auto top = sys1_string_table_.find(utf8_key(top_key));
         if (top == sys1_string_table_.end()) {
             return std::nullopt;
         }
-        const auto child = top->second.find(std::string(child_key));
+        const auto child = top->second.find(utf8_key(child_key));
         return child == top->second.end()
                    ? std::nullopt
                    : std::optional<std::string>(child->second);
@@ -18954,11 +19009,9 @@ public:
         }
         LandscapeObjectState& landscape = landscape_objects_.at(handle);
         const bool previous_visible = landscape.visible;
-        object_enabled_[handle] = enabled;
-        landscape.visible =
-            enabled != 0 &&
-            object_base_draw_enabled(handle) != 0 &&
-            object_visibility_threshold(handle) < 0x100U;
+        const bool previous_dirty = display_dirty_;
+        if (!set_display_object_enabled(handle, enabled)) return false;
+        display_dirty_ = previous_dirty;
         if (landscape.visible != previous_visible) {
             display_dirty_ = true;
         }
@@ -19468,18 +19521,17 @@ public:
             selected.bytes.size()) {
             throw BpFault("module code range is outside payload");
         }
-        const std::span<const uint8_t> caller_code = current_code();
-        std::vector<uint8_t> caller_copy(
-            caller_code.begin(), caller_code.end());
         const std::span<const uint8_t> root_code = memory_.code();
         std::vector<uint8_t> root_code_before(
             root_code.begin(), root_code.end());
-        const std::size_t trampoline_offset = caller_copy.size();
+        // AC2 0044CE40 appends at CThread+38. An active resource is a
+        // callable slice, not a replacement for the caller's complete arena.
+        // Its operands may still point into the root script's trailing data.
+        std::vector<uint8_t> combined = root_code_before;
+        const std::size_t trampoline_offset = combined.size();
         push_physical_return(thread_.ip);
         module_frames_.push_back(
-            {std::move(root_code_before)});
-        std::vector<uint8_t> combined =
-            std::move(caller_copy);
+            {std::move(root_code_before), thread_.id});
         combined.insert(
             combined.end(), trampoline.begin(), trampoline.end());
         combined.insert(
@@ -19487,6 +19539,7 @@ public:
             selected.bytes.begin() + code_offset,
             selected.bytes.begin() + code_offset + code_size);
         memory_.set_code(std::move(combined));
+        retain_current_thread_root_code();
         has_active_code_resource_ = false;
         active_code_resource_base_ = 0;
         memory_.set_active_code({});
@@ -19495,18 +19548,29 @@ public:
         return true;
     }
     bool return_mediated_module() {
-        if (module_frames_.empty()) {
+        const auto owned = std::find_if(module_frames_.rbegin(), module_frames_.rend(),
+            [this](const ModuleExecutionFrame& frame) { return frame.owner_thread_id == thread_.id; });
+        if (owned == module_frames_.rend()) {
             return false;
         }
-        const ModuleExecutionFrame frame = module_frames_.back();
-        module_frames_.pop_back();
+        const ModuleExecutionFrame frame = std::move(*owned);
+        module_frames_.erase(std::prev(owned.base()));
         // 004A64B0 unloads two program records with 0044BFD0, then pops
         // ONE saved return IP with 0044C370. The module's ordinary BP
         // return already consumed the trampoline call's return frame.
         const CallFrame caller = pop_physical_return();
         memory_.set_code(frame.root_code_before);
+        retain_current_thread_root_code();
         resume_physical_return(caller);
         return true;
+    }
+    void retain_current_thread_root_code() {
+        // Program append/unload mutates this CThread's code arena. Persist
+        // only these explicit mutations, not an entire copy every time slice.
+        auto& owner = active_child_handle_ != 0
+            ? program_threads_.at(active_child_handle_).code : main_code_;
+        const auto code = memory_.code();
+        owner.assign(code.begin(), code.end());
     }
     struct MemoryBoundary {
         uint32_t address = 0;
@@ -21088,6 +21152,7 @@ private:
     std::array<std::optional<LoadedModule>, 0xF0> modules_{};
     struct ModuleExecutionFrame {
         std::vector<uint8_t> root_code_before;
+        uint32_t owner_thread_id = 0;
     };
     std::vector<ModuleExecutionFrame> module_frames_;
     std::vector<MemoryBoundary> memory_boundaries_;
@@ -21222,6 +21287,7 @@ private:
     uint32_t next_resource_offset_ = 0;
     std::map<uint32_t, ResourceSegment> resource_segments_;
     std::map<uint32_t, std::vector<uint32_t>> resource_orders_by_thread_;
+    bool resource_retirement_pending_ = false; // host collection event
     std::string last_error_;
     std::optional<std::string> captured_error_;
     std::vector<std::string> output_lines_;

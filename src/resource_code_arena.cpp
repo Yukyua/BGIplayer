@@ -1,4 +1,6 @@
 #include "bgiplayer/vm.hpp"
+#include <bit>
+#include <cstring>
 
 namespace bgiplayer {
 namespace {
@@ -36,10 +38,62 @@ bool VM::resource_record_is_referenced(uint32_t id) const {
     for (const auto& [handle, state] : program_threads_)
         if (references(state.thread, state.has_code_resource, state.code_resource_base))
             return true;
+    const auto segment = resource_segments_.find(id);
+    if (segment == resource_segments_.end()) return false;
+    const uint32_t length = segment->second.code_size;
+    const auto points_here = [id,length](uint32_t value) {
+        if ((value >> 26U) == 1U) value &= 0x03FFFFFFU;
+        else if (value >= Memory::kCodeTag) return false;
+        return value >= id && value - id < length;
+    };
+    const auto thread_values = [&](const Thread& thread) {
+        for (uint32_t value : thread.stack.values()) if (points_here(value)) return true;
+        for (uint32_t value : thread.command_queue) if (points_here(value)) return true;
+        for (const auto& triple : thread.triple_command_queue)
+            for (uint32_t value : triple) if (points_here(value)) return true;
+        return false;
+    };
+    if (thread_values(thread_) || thread_values(root_container_thread_)) return true;
+    for (const auto& [handle,state] : program_threads_)
+        if (thread_values(state.thread)) return true;
+    const auto bytes_reference = [&](std::span<const uint8_t> bytes) {
+        // VM pointers may be unaligned; memcpy is a safe unaligned load.
+        for (std::size_t at = 0; at + 4U <= bytes.size(); ++at) {
+            uint32_t value;
+            if constexpr (std::endian::native == std::endian::little)
+                std::memcpy(&value, bytes.data() + at, 4);
+            else value = uint32_t(bytes[at]) | (uint32_t(bytes[at+1]) << 8U) |
+                         (uint32_t(bytes[at+2]) << 16U) | (uint32_t(bytes[at+3]) << 24U);
+            if (points_here(value)) return true;
+        }
+        return false;
+    };
+    if (bytes_reference(std::span<const uint8_t>(memory_.frame_).first(
+            std::min(memory_.global_frame_written_size_,memory_.frame_.size())))) return true;
+    const auto live_frame = [&](const std::vector<uint8_t>& frame, const Thread& thread) {
+        const std::size_t first = std::min<std::size_t>(thread.data_base,frame.size());
+        const std::size_t last = std::min<std::size_t>(thread.base,frame.size());
+        return last > first && bytes_reference(std::span<const uint8_t>(frame).subspan(first,last-first));
+    };
+    if (live_frame(memory_.local_frame_,thread_)) return true;
+    for (const auto& [handle,state] : program_threads_) {
+        const auto* backing = &state.frame;
+        uint32_t owner = state.allocation_owner_id;
+        for (std::size_t depth=0; owner != 0 && depth <= program_threads_.size(); ++depth) {
+            if (owner == thread_.id) { backing=&memory_.local_frame_; break; }
+            const auto found=program_threads_.find(owner);
+            if (found==program_threads_.end()) break;
+            backing=&found->second.frame; owner=found->second.allocation_owner_id;
+        }
+        if (live_frame(*backing,state.thread)) return true;
+    }
+    for (const auto& [handle,bytes] : memory_.heap_allocations_)
+        if (bytes_reference(bytes)) return true;
     return false;
 }
 
 void VM::retire_resource_record(uint32_t id) {
+    resource_retirement_pending_ = true;
     // Original program arenas retain their bytes after an unload. A worker
     // or a physical return frame may still address that span. Pin its host
     // translation until that reference has gone, then collect on allocation.
@@ -53,6 +107,9 @@ void VM::retire_resource_record(uint32_t id) {
 }
 
 void VM::release_thread_resources(uint32_t id) {
+    // Destroying a borrower can drop the final active/stack reference even
+    // when that thread never owned a loaded program record itself.
+    resource_retirement_pending_ = true;
     const auto owner = resource_orders_by_thread_.find(id);
     if (owner == resource_orders_by_thread_.end()) return;
     const auto records = std::move(owner->second);
@@ -61,17 +118,19 @@ void VM::release_thread_resources(uint32_t id) {
 }
 
 void VM::collect_retired_resource_records() {
+    // Selection changes alone do not trigger a root scan every frame.
+    if (scheduler_saved_thread_) { resource_retirement_pending_=true; return; }
     std::set<uint32_t> owned;
     for (const auto& [thread, records] : resource_orders_by_thread_)
         owned.insert(records.begin(), records.end());
     std::vector<uint32_t> retired;
     for (const auto& [key, data] : resource_cache_) {
         const uint32_t id = resource_key_address(key);
-        if (!owned.contains(id) && !resource_record_is_referenced(id))
+        if (!owned.contains(id))
             retired.push_back(id);
     }
     for (uint32_t id : retired) retire_resource_record(id);
-
+    resource_retirement_pending_ = false;
 }
 
 uint32_t VM::allocate_resource_address(std::size_t bytes) {

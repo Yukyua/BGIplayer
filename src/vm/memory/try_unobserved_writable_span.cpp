@@ -16,8 +16,10 @@ std::span<uint8_t> Memory::try_unobserved_writable_span(
             return std::span<uint8_t>(bytes).subspan(location.offset, size);
         }
         if (!frame_byte_watches_.empty()) return {};
-        if (location.space == Space::GlobalFrame)
+        if (location.space == Space::GlobalFrame) {
+            global_frame_written_size_ = std::max(global_frame_written_size_, location.offset + size);
             return std::span<uint8_t>(frame_).subspan(location.offset, size);
+        }
         if (location.space == Space::ThreadFrame)
             return std::span<uint8_t>(local_frame_).subspan(location.offset, size);
     } catch (const BpFault&) {

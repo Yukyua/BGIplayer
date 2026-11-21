@@ -41,14 +41,7 @@ bool VM::install_control_display_procedure(Thread& thread,
     p.next_update_ms = p.started_ms + 1U; // CProcedure+8(1),00436D70
     // 004371A9 invokes the TARGET's vtable+4(1). The base implementation
     // 0041FF30 enables +14 and walks all linked children unconditionally.
-    std::set<uint32_t> enabled;
-    const auto enable = [&](const auto& self, uint32_t current) -> void {
-        if (!enabled.insert(current).second) return;
-        set_base_draw_enabled(current, 1);
-        if (const auto children = group_children_.find(current); children != group_children_.end())
-            for (uint32_t child : children->second) self(self, child);
-    };
-    enable(enable, object);
+    set_display_object_enabled(object, 1);
     control_display_procedures_.push_back(p);
     const std::size_t index = control_display_procedures_.size() - 1U;
     if (debug_trace(DebugTrace::Display))

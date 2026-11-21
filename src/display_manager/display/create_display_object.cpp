@@ -15,9 +15,9 @@ uint32_t VM::create_display_object() {
     const uint32_t id = 0x80000000U | slot;
     register_display_object(id);
     object_display_classes_[id] = DisplayObjectClass::CDspObjSprite;
-    object_enabled_[id] = 1;
+    object_enabled_[id] = 0;
     object_child_propagation_[id] = 0;
-    object_base_draw_enabled_[id] = 0;
+    object_base_draw_enabled_[id] = 1;
     object_effect_level_[id] = 0;
     object_visibility_threshold_[id] = 0;
     object_positions_[id] = {0, 0};

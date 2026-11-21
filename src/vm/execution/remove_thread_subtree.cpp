@@ -21,6 +21,9 @@ void VM::remove_thread_subtree(uint32_t id) {
         std::erase(owner->children, id);
     }
     std::erase(root_children_, id);
+    std::erase_if(module_frames_, [id](const ModuleExecutionFrame& frame) {
+        return frame.owner_thread_id == id;
+    });
     program_threads_.erase(found);
     release_thread_resources(id);
 }

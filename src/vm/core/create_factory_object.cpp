@@ -69,8 +69,8 @@ std::optional<VM::FactoryObject> VM::create_factory_object(
         object_visibility_threshold_[handle] = 0;
         object_scaled_level_[handle] = 0;
         object_positions_[handle] = {0,0};
-        object_enabled_[handle] = 1;
-        object_base_draw_enabled_[handle] = 0;
+        object_enabled_[handle] = 0;
+        object_base_draw_enabled_[handle] = 1;
         object_raw_fields_[{handle,0x18U}] = 7;
         object_raw_fields_[{handle,0x20U}] = instance_id;
         object_raw_fields_[{handle,0x84U}] = 1;
@@ -91,8 +91,8 @@ std::optional<VM::FactoryObject> VM::create_factory_object(
         for (auto it=object_raw_fields_.begin();it!=object_raw_fields_.end();) {
             if (it->first.first==handle) it=object_raw_fields_.erase(it); else ++it;
         }
-        object_enabled_[handle] = 1;
-        object_base_draw_enabled_[handle] = 0;
+        object_enabled_[handle] = 0;
+        object_base_draw_enabled_[handle] = 1;
         object_effect_level_[handle] = 0;
         object_visibility_threshold_[handle] = 0;
         object_scaled_level_[handle] = 0;

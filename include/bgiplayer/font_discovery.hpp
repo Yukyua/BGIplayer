@@ -14,6 +14,7 @@ struct HostFontFileFace {
     uint32_t charset = 0;
     bool cjk_coverage = false;
     uint32_t weight = 400;
+    bool multilingual_cjk_coverage = false;
 };
 // Exact localized SFNT family names and Unicode cmap coverage.
 std::vector<HostFontFileFace> inspect_font_file_faces(const std::filesystem::path& file);

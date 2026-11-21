@@ -13,8 +13,9 @@ NativeSignal grp0_blend_bitmap_masked(VM& vm, Thread& thread) {
     const int32_t y = static_cast<int32_t>(thread.stack.pop());
     const int32_t x = static_cast<int32_t>(thread.stack.pop());
     const uint32_t destination = thread.stack.pop();
-    if (destination >= 0x4000U ||
-        source >= 0x4000U || mask >= 0x4000U) {
+    // AC2 004892B0 validates destination/source only. 00402DF0 treats
+    // any unresolved mask (including -1) as the ordinary alpha blend.
+    if (destination >= 0x4000U || source >= 0x4000U) {
         throw std::runtime_error(
             "Grp0:0x19 bitmap type exceeds 0x3FFF");
     }

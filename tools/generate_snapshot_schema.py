@@ -76,7 +76,7 @@ records['bgiplayer::Memory']=[f for f in records['bgiplayer::Memory'] if f['name
 exclude={
  'bgiplayer::VM::GraphicsSurface': {'defer_rgba_mirror'},
  'bgiplayer::PlainTextLayout': {'ruby_runs'}, # Consumed into glyph nodes before procedure installation.
- 'bgiplayer::Memory': {'active_code_', 'code_fallbacks_', 'frame_byte_watches_'},
+ 'bgiplayer::Memory': {'active_code_', 'code_fallbacks_', 'frame_byte_watches_', 'global_frame_written_size_'},
  'bgiplayer::NativeRegistry': {'handlers_'},
  'bgiplayer::D0Subsystem::Worker': {'critical_section', 'event', 'thread'},
  'bgiplayer::SdlAudioBackend': {'mutex_', 'device_id_', 'initialized_',
@@ -84,7 +84,7 @@ exclude={
     'cached_bgm_sample_rate_', 'cached_bgm_channels_'},
  'bgiplayer::VM': {'natives_', 'lock_registry_mutex_', 'lock_registry_event_',
                     'display_warning_keys_', 'display_warning_context_', 'display_failure_serial_',
-                    'display_frame_gpu_cached_'},
+                    'display_frame_gpu_cached_', 'resource_retirement_pending_'},
 }
 for name, fields in records.items():
  for f in fields:

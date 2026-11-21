@@ -6,6 +6,8 @@
 namespace bgiplayer {
 void Memory::write_u16(uint32_t address, uint32_t base, uint16_t value) {
     const Location location = resolve(address, base, 2);
+    if (location.space == Space::GlobalFrame)
+        global_frame_written_size_ = std::max(global_frame_written_size_, location.offset + 2U);
     if (location.space == Space::Code ||
         location.space == Space::ActiveCode ||
         location.space == Space::FallbackCode) {

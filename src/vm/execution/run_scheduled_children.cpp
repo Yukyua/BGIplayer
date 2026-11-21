@@ -251,7 +251,7 @@ bool VM::run_scheduled_children() {
     select_code(main_code_, main_has_resource, main_resource_base);
     memory_.materialize_code();
     scheduler_saved_thread_.reset();
-    collect_retired_resource_records();
+    if (resource_retirement_pending_) collect_retired_resource_records();
     return executed;
 }
 }  // namespace bgiplayer

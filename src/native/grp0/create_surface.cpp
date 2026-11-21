@@ -12,8 +12,10 @@ NativeSignal grp0_create_surface(VM& vm, Thread& thread) {
     const uint32_t type = thread.stack.pop();
     if (type > 0x3FFFU || width == 0 || height == 0 ||
         static_cast<uint64_t>(width) * height > 0x04000000U) {
-        throw std::runtime_error(
-            "Grp0:0x11 invalid graphics surface geometry");
+        std::ostringstream message;
+        message << "Grp0:0x11 invalid graphics surface geometry bitmap=" << type
+                << " width=" << width << " height=" << height << " format=" << format;
+        throw std::runtime_error(message.str());
     }
     vm.create_graphics_surface(type, height, width, format);
     return NativeSignal::Continue;

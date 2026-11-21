@@ -11,6 +11,14 @@ NativeSignal ff_dispatch(VM& vm, Thread& thread) {
         const uint32_t path_address = thread.stack.pop();
         const uint32_t prefix_address = thread.stack.pop();
         const uint32_t index = thread.stack.pop();
+        if (debug_trace(DebugTrace::Display)) {
+            std::cout << "FF_MODULE_LOAD thread=" << thread.id << " ip=0x" << std::hex
+                      << vm.current_opcode_ip() << " index=" << index
+                      << " prefix=0x" << prefix_address << " path=0x" << path_address
+                      << " root_size=0x" << vm.memory().code().size()
+                      << " active_size=0x" << vm.memory().active_code().size() << std::dec
+                      << " frames=" << thread.frame_stack.size() << '\n';
+        }
         if (index >= 0xF0U || path_address == 0) {
             std::ostringstream message;
             message << "FF:0xF0 invalid module arguments index=" << index
@@ -47,7 +55,9 @@ NativeSignal ff_dispatch(VM& vm, Thread& thread) {
     if (selector < 0xF0U) {
         if (debug_trace(DebugTrace::Display)) {
             const auto& module = vm.module(selector);
-            std::cout << "FF_MODULE slot=" << selector
+            std::cout << "FF_MODULE slot=" << static_cast<unsigned>(selector)
+                      << " thread=" << thread.id << " ip=" << vm.current_opcode_ip()
+                      << " root_size=" << vm.memory().code().size()
                       << " loaded=" << (module.has_value() ? 1 : 0);
             if (module) std::cout << " path=" << module->path
                                   << " bytes=" << module->bytes.size();

@@ -94,6 +94,11 @@ std::vector<HostFontFileFace> inspect_font_file_faces(const std::filesystem::pat
             FT_Get_Char_Index(face,0xAC00)?0x88U:FT_Get_Char_Index(face,0x4E00)?0x86U:0U;
         const bool cjk = FT_Get_Char_Index(face,0x3042) && FT_Get_Char_Index(face,0x30A2) &&
                          FT_Get_Char_Index(face,0x4E2D) && FT_Get_Char_Index(face,0x6587);
+        // Automatic substitutes should cover the game's supported languages,
+        // rather than passing on shared ideographs but missing common Chinese.
+        const bool multilingual = cjk && FT_Get_Char_Index(face,0x4E3A) &&
+            FT_Get_Char_Index(face,0x5D2D) && FT_Get_Char_Index(face,0x7B80) &&
+            FT_Get_Char_Index(face,0x9AD4);
         const auto* os2=static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face,ft_sfnt_os2));
         const uint32_t weight=os2 && os2->usWeightClass?os2->usWeightClass:400U;
         std::set<std::string> names;
@@ -104,7 +109,7 @@ std::vector<HostFontFileFace> inspect_font_file_faces(const std::filesystem::pat
                 auto value=family_name(name);if(!value.empty())names.insert(std::move(value));
             }
         }
-        for(const auto& name:names)result.push_back({name,file,index,charset,cjk,weight});
+        for(const auto& name:names)result.push_back({name,file,index,charset,cjk,weight,multilingual});
         FT_Done_Face(face);
     }
     FT_Done_FreeType(library);return result;
@@ -118,6 +123,7 @@ std::optional<HostFontFileFace> select_default_cjk_font(
     for(const auto& face:faces){
         if(!face.cjk_coverage)continue;
         int score=serif(face.family)==prefer_serif?0:100;
+        if(face.multilingual_cjk_coverage)score-=50;
         score+=static_cast<int>((face.weight>400U?face.weight-400U:400U-face.weight)/20U);
         if(face.family==(prefer_serif?"Hiragino Mincho ProN":"Hiragino Sans"))score-=30;
         else if(face.family.find(prefer_serif?"Noto Serif CJK":"Noto Sans CJK")!=std::string::npos)score-=20;

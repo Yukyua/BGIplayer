@@ -18,6 +18,15 @@ struct SnapshotCodec {
     }
 #include "bgiplayer/snapshot_schema.inc"
 
+    static std::string_view checkpoint_schema() {
+        // The fields are unchanged, but historical checkpoints mixed the
+        // meanings of display +4 and +14. Reject that ambiguous state rather
+        // than silently restoring inverted gates. Ordinary game saves do not
+        // use this implementation-only checkpoint format.
+        static const std::string identity = std::string(schema_identity) + "/display-gates-v2";
+        return identity;
+    }
+
     struct Archive {
         bool reading;
         std::vector<uint8_t>& bytes;
@@ -194,7 +203,7 @@ struct SnapshotCodec {
         try {
             auto out=host_files::open_write(staging);
             if(!out)throw Error("cannot create VM snapshot: "+staging.string());
-            write_snapshot_container(out,payload,schema_identity,game,clock,hash(payload),
+            write_snapshot_container(out,payload,checkpoint_schema(),game,clock,hash(payload),
                                      snapshot_compression_enabled());
             out.close();if(!out)throw Error("cannot finish VM snapshot: "+staging.string());
             host_files::rename(staging,path);
@@ -206,7 +215,7 @@ struct SnapshotCodec {
     static void load(VM& vm,const std::filesystem::path& path,std::string_view game, SdlAudioBackend* audio) {
         auto in=host_files::open_read(path,std::ios::binary|std::ios::ate);
         if(!in)throw Error("cannot open VM snapshot: "+path.string());
-        auto container=read_snapshot_container(in,schema_identity);
+        auto container=read_snapshot_container(in,checkpoint_schema());
         if(container.game_identity!=game && !allow_content_check_failure("VM snapshot game-resource identity mismatch"))
             throw Error("VM snapshot belongs to different game resources");
         auto& bytes=container.payload;
@@ -237,6 +246,8 @@ struct SnapshotCodec {
         stop_workers(vm.d0_);
         for(auto& [id,mutex]:vm.named_mutexes_){(void)id;if(vm.named_mutex_hooks_.close)vm.named_mutex_hooks_.close(mutex.handle);}
         transfer(vm,candidate);
+        vm.memory_.global_frame_written_size_ = vm.memory_.frame_.size();
+        vm.resource_retirement_pending_ = true;
         vm.display_frame_gpu_cached_=false;
         if(has_audio) {
             audio->retire_progressive_tracks();

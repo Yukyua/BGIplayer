@@ -831,13 +831,14 @@ int run(const Options& options) {
                   sub_opcode == 0x85U ||
                   sub_opcode == 0x86U)) ||
                 (opcode == 0x90U &&
-                 (sub_opcode == 0x32U ||
+                 (sub_opcode == 0x32U || sub_opcode == 0x33U ||
+                  sub_opcode == 0x56U || sub_opcode == 0x58U || sub_opcode == 0xE8U ||
                   sub_opcode == 0x34U ||
                   sub_opcode == 0x35U ||
                   sub_opcode == 0x36U ||
                   sub_opcode == 0x38U)) ||
                 (opcode == 0x91U &&
-                 (sub_opcode == 0x1FU ||
+                 (sub_opcode == 0x1FU || sub_opcode == 0x33U ||
                   sub_opcode == 0x40U ||
                   sub_opcode == 0x66U));
             if (!trace || !wanted) {
@@ -870,10 +871,15 @@ int run(const Options& options) {
                 }
             }
             if ((opcode == 0x90U &&
-                (sub_opcode == 0x32U || sub_opcode == 0x34U || sub_opcode == 0x85U)) ||
-                (opcode == 0x91U && sub_opcode == 0x66U)) {
+                (sub_opcode == 0x32U || sub_opcode == 0x33U || sub_opcode == 0x34U ||
+                 sub_opcode == 0x38U || sub_opcode == 0x56U || sub_opcode == 0x58U ||
+                 sub_opcode == 0x85U || sub_opcode == 0xE8U)) ||
+                (opcode == 0x91U && (sub_opcode == 0x33U || sub_opcode == 0x66U))) {
                 const auto& values = vm.main_thread().stack.values();
-                const std::size_t count = opcode == 0x91U ? 4U : sub_opcode == 0x85U ? 7U : 2U;
+                const std::size_t count = opcode == 0x91U ? 4U :
+                    sub_opcode == 0x85U || sub_opcode == 0x56U ? 7U :
+                    sub_opcode == 0x58U ? 9U : sub_opcode == 0x38U ? 5U :
+                    sub_opcode == 0xE8U ? 4U : sub_opcode == 0x33U ? 3U : 2U;
                 const std::size_t begin = values.size() > count ? values.size() - count : 0U;
                 std::cout << " args=" << std::hex;
                 for (std::size_t index = begin; index < values.size(); ++index)
@@ -1451,6 +1457,18 @@ int run(const Options& options) {
                       << " field184=" << slot.field_184 << " option=" << slot.field_1A4
                       << " velocity=" << slot.field_190 << ',' << slot.field_194 << ','
                       << slot.field_198 << ',' << slot.field_19C << ',' << slot.field_1A0 << '\n';
+        }
+        for (const auto& [handle, sprite] : vm.sprites()) {
+            const auto position = vm.object_position(handle);
+            const auto fixed = vm.object_absolute_position(handle);
+            std::cout << "FINAL_SPRITE handle=0x" << std::hex << handle
+                      << std::dec << " bitmap=" << sprite.bitmap
+                      << " xy=" << sprite.x << ',' << sprite.y
+                      << " base_xy=" << (position ? position->first : 0) << ','
+                      << (position ? position->second : 0)
+                      << " fixed=" << (fixed ? (*fixed)[0] : 0) << ','
+                      << (fixed ? (*fixed)[1] : 0)
+                      << " visible=" << vm.object_draw_visible(handle) << '\n';
         }
         for (const auto& [handle, window] : vm.window_objects()) {
             std::cout << "FINAL_WINDOW handle=0x" << std::hex << handle
@@ -2945,6 +2963,19 @@ int run(const Options& options) {
                     }
                 }
                 message << ']';
+            }
+            // Requested diagnostics should survive the fault they diagnose.
+            if (options.screenshot) {
+                try { save_screenshot(); }
+                catch (const std::exception& error) {
+                    std::cerr << "warning: fault screenshot failed: " << error.what() << '\n';
+                }
+            }
+            if (options.save_snapshot) {
+                try { save_checkpoint(*options.save_snapshot); }
+                catch (const std::exception& error) {
+                    std::cerr << "warning: fault snapshot failed: " << error.what() << '\n';
+                }
             }
             throw Error(message.str());
         }

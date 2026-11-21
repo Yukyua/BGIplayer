@@ -52,6 +52,9 @@ void VM::jump(uint32_t target) {
             return;
         }
     }
-    throw BpFault("jump target outside code arena");
+    std::ostringstream diagnostic;
+    diagnostic << "jump target outside code arena target=0x" << std::hex << target
+               << " root_size=0x" << root_code.size();
+    throw BpFault(diagnostic.str());
 }
 }  // namespace bgiplayer
