@@ -152,7 +152,8 @@ def build(args):
     resource += [f'{100+i} RCDATA "{entry["name"]}"' for i, entry in enumerate(manifest['archives'])]
     (output/'translation.rc').write_text('\n'.join(resource)+'\n')
     subprocess.run([windres, 'translation.rc', '-O', 'coff', '-o', 'translation-res.o'], cwd=output, check=True)
-    subprocess.run([cc, '-mcrtdll=msvcrt-os', '-O2', '-Wall', '-Wextra', '-municode', '-I', str(output), str(source),
+    subprocess.run([cc, '-mcrtdll=msvcrt-os', '-O2', '-Wall', '-Wextra', '-municode', '-Wl,--subsystem,windows',
+                    '-I', str(output), str(source),
                     str(output/'translation-res.o'), '-lbcrypt', '-o', str(output/'BGI_Chinese.exe')], check=True)
     # CrossOver supplies private UCRT API sets absent from some native systems.
     # Assert the actual PE imports rather than trusting the compiler CRT option.

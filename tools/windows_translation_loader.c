@@ -39,6 +39,18 @@ static LONG CALLBACK observe_exception(PEXCEPTION_POINTERS exception){
  return EXCEPTION_CONTINUE_SEARCH;
 }
 static HANDLE (WINAPI *real_open)(LPCWSTR,DWORD,DWORD,LPSECURITY_ATTRIBUTES,DWORD,DWORD,HANDLE);
+static int (WINAPI *real_wctomb)(UINT,DWORD,LPCWCH,int,LPSTR,int,LPCCH,LPBOOL);
+static int WINAPI translated_wctomb(UINT code_page,DWORD flags,LPCWCH wide,int wide_len,LPSTR out,int out_len,LPCCH default_char,LPBOOL used_default){
+ if(code_page==932&&wide&&wide_len!=0){
+  BOOL probe_used=FALSE;
+  int probe=real_wctomb(932,flags,wide,wide_len,NULL,0,default_char,&probe_used);
+  if(probe>0&&probe_used){
+   if(used_default)*used_default=FALSE;
+   return real_wctomb(CP_UTF8,0,wide,wide_len,out,out_len,NULL,NULL);
+  }
+ }
+ return real_wctomb(code_page,flags,wide,wide_len,out,out_len,default_char,used_default);
+}
 static wchar_t root[32768],stage[32768],font_file[32768],font_family[LF_FACESIZE];
 static HFONT (WINAPI *real_font_w)(int,int,int,int,int,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,LPCWSTR);
 static HANDLE trace_output=INVALID_HANDLE_VALUE;
@@ -117,6 +129,7 @@ BOOL WINAPI DllMain(HINSTANCE module,DWORD reason,LPVOID reserved){
  if(n){n=GetEnvironmentVariableW(L"BGI_TRANSLATION_FAMILY",font_family,LF_FACESIZE);if(!n||n>=LF_FACESIZE)return dll_fail("font-family");}
  real_font_w=(void*)GetProcAddress(GetModuleHandleW(L"gdi32.dll"),"CreateFontW");if(font_file[0]&&!real_font_w)return dll_fail("resolve-CreateFontW");
  real_open=(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"CreateFileW");if(!real_open)return dll_fail("resolve-CreateFileW");
+ real_wctomb=(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"WideCharToMultiByte");
  static wchar_t trace_path[32768];n=GetEnvironmentVariableW(L"BGI_TRANSLATION_TRACE",trace_path,32768);
  if(n&&n<32768)trace_output=real_open(trace_path,GENERIC_WRITE,FILE_SHARE_READ,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
  real_read=(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"ReadFile");
@@ -143,6 +156,7 @@ BOOL WINAPI DllMain(HINSTANCE module,DWORD reason,LPVOID reserved){
    else if(trace_output!=INVALID_HANDLE_VALUE&&real_read&&!strcmp((char*)symbol->Name,"ReadFile"))replacement=translated_read;
    else if(font_file[0]&&!strcmp((char*)symbol->Name,"CreateFontW"))replacement=translated_font_w;
    else if(font_file[0]&&!strcmp((char*)symbol->Name,"CreateFontA"))replacement=translated_font_a;
+   else if(real_wctomb&&!strcmp((char*)symbol->Name,"WideCharToMultiByte"))replacement=translated_wctomb;
    else continue;
    DWORD old;if(!VirtualProtect(&iat->u1.Function,sizeof iat->u1.Function,PAGE_READWRITE,&old))return dll_fail("unprotect-IAT");
    iat->u1.Function=(ULONGLONG)(uintptr_t)replacement;

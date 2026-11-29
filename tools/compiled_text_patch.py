@@ -33,6 +33,14 @@ OBSERVED = set(int(word, 16) for word in """
 # These read stack arguments, never the inline-word helper scrctrl06A3.
 # Bounded original disassembly: ghproj/kanojostep_translation/.
 OBSERVED.update((0x34, 0x10B, 0x225))
+# Original OneNightAfter sysprg.arc: scrctrl (0x39, 0xD0), scrsys (0x112, 0x124),
+# scrslct6 (0x17A, 0x17B), scrmsg2 (0x209), scrsys2 (0x400..0x405, 0x410,
+# 0x462..0x464). All consume stack operands, never scrctrl inline-word 0x468.
+# Bounded original bytecode evidence: ghproj/onenightafter_translation/.
+OBSERVED.update((
+    0x39, 0xD0, 0x112, 0x124, 0x17A, 0x17B, 0x209,
+    0x400, 0x401, 0x402, 0x403, 0x404, 0x405, 0x410, 0x462, 0x463, 0x464,
+))
 OPERANDS = {0: 1, 1: 1, 2: 1, 3: 1, 8: 1, 9: 1, 10: 1,
             0x17: 1, 0x19: 1, 0x3F: 1, 0x7F: 2}
 # Preserve complete tags, printf-style substitutions and control units exactly.
@@ -184,6 +192,20 @@ class CompiledScript:
             raise ValueError("text operands overlap semantic roles")
         return sorted(records, key=lambda record: record["operand_offset"])
 
+    def synchronized_speaker_key_operands(self):
+        """Return (operand_offset, source_text) for SetLineIcon (0x469) and SNS/LINE (0x464) speaker keys."""
+        results = []
+        for index, instruction in enumerate(self.instructions):
+            if instruction.opcode == 0x469:
+                if index >= 3 and self.instructions[index - 1].opcode == 0x3F and self.instructions[index - 3].opcode == 3:
+                    arg = self.instructions[index - 3]
+                    results.append((self.code_base + arg.offset + 4, self.raw_string(arg.operands[0]).decode("cp932")))
+            elif instruction.opcode == 0x464:
+                if index >= 7 and self.instructions[index - 1].opcode == 0x3F and self.instructions[index - 7].opcode == 3:
+                    arg = self.instructions[index - 7]
+                    results.append((self.code_base + arg.offset + 4, self.raw_string(arg.operands[0]).decode("cp932")))
+        return results
+
 
 def normalize_changed_strings(original, replacement, encoding, errors="strict", overrides=None):
     """Convert translated operands without guessing encodings of original data.
@@ -294,6 +316,24 @@ def build(args):
             raise ValueError("duplicate translation ID")
         if item.get("target") is not None:
             translations[item["id"]] = item
+    speaker_map = {}
+    speaker_map_path = getattr(args, "speaker_map", None)
+    if speaker_map_path:
+        raw_map = json.loads(speaker_map_path.read_text(encoding="utf-8"))
+        for src_name, spec in raw_map.items():
+            if isinstance(spec, str):
+                target_name, enc = spec, "utf-8"
+            else:
+                target_name, enc = spec["target"], spec.get("encoding", "utf-8")
+            if not isinstance(target_name, str) or not target_name or "\0" in target_name:
+                raise ValueError("invalid speaker_map target for " + src_name)
+            if enc not in ("utf-8", "cp932"):
+                raise ValueError("unsupported speaker_map encoding for " + src_name)
+            if TOKENS.findall(target_name) != TOKENS.findall(src_name):
+                raise ValueError("speaker_map alters control/macro tokens for " + src_name)
+            if re.search(r"主人公（(?:姓|名)）", src_name) and enc != "cp932":
+                raise ValueError("speaker_map macro entry must use cp932: " + src_name)
+            speaker_map[src_name] = (target_name.encode(enc), enc)
     used = set()
     for entry in manifest["scripts"]:
         payload = (args.workspace / entry["original_file"]).read_bytes()
@@ -303,11 +343,25 @@ def build(args):
         records = script.text_records(entry["archive"], entry["resource"])
         replacement, strings = bytearray(payload), {}
         counts = Counter()
+        patched_offsets = set()
         for record in records:
             item = translations.get(record["id"])
             if record["role"] == "speaker_key":
                 if item is not None:
                     raise ValueError("speaker lookup keys are not translation targets")
+                mapped = speaker_map.get(record["source"])
+                if mapped is not None:
+                    encoded, enc = mapped
+                    if encoded != record["source"].encode("cp932"):
+                        if encoded not in strings:
+                            strings[encoded] = len(replacement) - script.code_base
+                            replacement.extend(encoded + b"\0")
+                        struct.pack_into("<I", replacement, record["operand_offset"], strings[encoded])
+                        patched_offsets.add(record["operand_offset"])
+                        counts["translated_speaker_key"] += 1
+                        if enc == "cp932":
+                            counts["cp932_speaker_count"] += 1
+                        continue
                 counts["preserved_speaker_key"] += 1
                 continue
             if item is None:
@@ -340,22 +394,38 @@ def build(args):
                 strings[encoded] = len(replacement) - script.code_base
                 replacement.extend(encoded + b"\0")
             struct.pack_into("<I", replacement, record["operand_offset"], strings[encoded])
+            patched_offsets.add(record["operand_offset"])
             used.add(item["id"])
             counts["translated_" + record["role"]] += 1
+        if speaker_map:
+            for offset, src_name in script.synchronized_speaker_key_operands():
+                mapped = speaker_map.get(src_name)
+                if mapped is None:
+                    continue
+                encoded, _enc = mapped
+                if encoded == src_name.encode("cp932"):
+                    continue
+                if encoded not in strings:
+                    strings[encoded] = len(replacement) - script.code_base
+                    replacement.extend(encoded + b"\0")
+                struct.pack_into("<I", replacement, offset, strings[encoded])
+                patched_offsets.add(offset)
+                counts["synchronized_speaker_lookup"] += 1
         # Every original byte outside the selected typed string operands remains
         # intact; unmodified header, pool, branch targets and exports are kept.
-        allowed = {record["operand_offset"] + index for record in records if record["id"] in used for index in range(4)}
+        allowed = {offset + index for offset in patched_offsets for index in range(4)}
         if any(payload[index] != replacement[index] for index in range(len(payload)) if index not in allowed):
             raise ValueError("builder modified an unselected original byte")
         coverage.append({"archive": entry["archive"], "resource": entry["resource"], **counts})
-        if any(key.startswith("translated_") and value for key, value in counts.items()):
+        if any((key.startswith("translated_") or key == "synchronized_speaker_lookup") and value for key, value in counts.items()):
             entries.append({"archive": entry["archive"], "resource": entry["resource"],
                             "original_size": len(payload), "original_sha256": digest(payload),
                             "payload": bytes(replacement)})
     if used != set(translations):
         raise ValueError("translation contains unknown or ineligible operand IDs")
     translation_patch.write_patch(entries, args.output)
-    report = {"format": "BGI-COMPILED-TEXT-COVERAGE-1", "scope": "dialogue and choices; speaker/internal lookup keys preserved", "complete": all(not any((key.startswith("untranslated_") or key.startswith("blocked_")) and value for key, value in item.items()) for item in coverage),
+    scope = "dialogue, choices, and synchronized speaker names/keys" if speaker_map else "dialogue and choices; speaker/internal lookup keys preserved"
+    report = {"format": "BGI-COMPILED-TEXT-COVERAGE-1", "scope": scope, "complete": all(not any((key.startswith("untranslated_") or key.startswith("blocked_")) and value for key, value in item.items()) for item in coverage),
               "scripts": coverage, "patch_sha256": digest(args.output.read_bytes())}
     args.output.with_suffix(args.output.suffix + ".coverage.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Built {len(entries)} script replacements; complete={report['complete']}")
@@ -371,6 +441,7 @@ def main():
     pack = commands.add_parser("build")
     pack.add_argument("workspace", type=Path)
     pack.add_argument("--translations", type=Path, required=True)
+    pack.add_argument("--speaker-map", type=Path, help="optional JSON mapping speaker keys to translated display names, synchronized with SetLineIcon/SNS keys")
     pack.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
