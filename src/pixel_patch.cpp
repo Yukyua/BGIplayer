@@ -110,6 +110,9 @@ std::shared_ptr<GpuPixelStorage> crop_host_pixel_storage(
             row_bytes>source->size()-offset-(rows-1)*stride)return {};
     const auto w=static_cast<uint32_t>(row_bytes/4),h=static_cast<uint32_t>(rows);
     if(!exact_pixels_worthwhile(w,h,true))return {};
+    const char* forced=std::getenv("BGI_GPU");
+    if(!(forced && std::strcmp(forced,"1")==0) && offset==0 && stride==row_bytes &&
+            source->size()==row_bytes*rows)return source;
     const std::array<std::shared_ptr<GpuPixelStorage>,1> inputs{source};
     const std::array<uint64_t,4> key{offset,stride,row_bytes,rows};
     if(auto cached=find_gpu_pixel_cache("crop",inputs,key))return cached;
@@ -117,9 +120,6 @@ std::shared_ptr<GpuPixelStorage> crop_host_pixel_storage(
         if(result)store_gpu_pixel_cache("crop",inputs,key,result);
         return result;
     };
-    const char* forced=std::getenv("BGI_GPU");
-    if(!(forced && std::strcmp(forced,"1")==0) && offset==0 && stride==row_bytes &&
-            source->size()==row_bytes*rows)return source;
     if(auto patched=std::dynamic_pointer_cast<PixelPatch>(source))
         if(auto result=patched->crop(offset,stride,row_bytes,rows))return publish(std::move(result));
     ExactPixelPixels p{{{},0,static_cast<uint32_t>(row_bytes),w,h,2,4},

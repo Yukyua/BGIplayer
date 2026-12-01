@@ -2180,7 +2180,12 @@ int run(const Options& options) {
     DisplayFrameTextureCache display_texture;
     vm.set_display_frame_readback_provider([&](VM::GraphicsSurface& frame) {
         int width=0,height=0;
-        if(!display_texture.read_raw_pixels(frame.pixels,width,height))return false;
+        std::shared_ptr<GpuPixelStorage> owner;
+        if(!retain_cpu_pixel_copies() && display_texture.read_raw_storage(owner,width,height)) {
+            frame.pixels.replace_gpu_storage(std::move(owner));
+        } else if(!display_texture.read_raw_pixels(frame.pixels,width,height)) {
+            return false;
+        }
         frame.width=static_cast<uint32_t>(width);frame.height=static_cast<uint32_t>(height);
         frame.stride=frame.width*4;frame.format=1;frame.bytes_per_pixel=4;return true;
     });

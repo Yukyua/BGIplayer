@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <vector>
+#include "bgiplayer/metal_frame_bridge.hpp"
 #include "bgiplayer/pixel_storage.hpp"
 
 namespace bgiplayer {
@@ -34,7 +35,7 @@ public:
     }
     bool upload(SDL_Renderer* renderer, int width, int height,
                 std::span<const uint8_t> rgba, std::span<const uint8_t> raw_bgra = {}) {
-        if (width <= 0 || height <= 0 || rgba.size() != uint64_t(width)*height*4U)
+        if (width <= 0 || height <= 0 || rgba.size() != uint64_t(width)*uint64_t(height)*4U)
             return false;
         if (native_display_ || renderer_ != renderer || width_ != width || height_ != height) {
             native_display_=false;
@@ -65,25 +66,47 @@ public:
     // upload. Retain the immutable native owner for on-demand raw captures.
     // Backends without custom alpha blending use the ordinary RGBA route.
     bool upload_native(SDL_Renderer* renderer,int width,int height,std::shared_ptr<GpuPixelStorage> native) {
-        if(width<=0 || height<=0 || !native || native->size()!=uint64_t(width)*height*4U)return false;
-        const bool reuse=native_display_ && renderer_==renderer && width_==width && height_==height;
+        if(width<=0 || height<=0 || !native || native->size()!=uint64_t(width)*uint64_t(height)*4U)return false;
+        auto concrete=native->concrete_storage();
+        auto readable=concrete?std::move(concrete):std::move(native);
+        if(metal_frame_bridge_available(renderer) && readable->native_handle("metal-buffer")!=nullptr) {
+            if(renderer_!=renderer || width_!=width || height_!=height || !native_display_) {
+                SDL_DestroyTexture(texture_);texture_=nullptr;
+            }
+            SDL_DestroyTexture(raw_texture_);raw_texture_=nullptr;
+            renderer_=renderer;width_=width;height_=height;invalidate();
+            native_display_=true;metal_bridged_=true;raw_owner_=std::move(readable);valid_=true;++generation_;
+            return true;
+        }
+        const bool reuse=native_display_ && !metal_bridged_ && texture_!=nullptr &&
+            renderer_==renderer && width_==width && height_==height;
         auto* candidate=reuse?texture_:SDL_CreateTexture(renderer,SDL_PIXELFORMAT_BGRA32,SDL_TEXTUREACCESS_STATIC,width,height);
         if(!candidate)return false;
-        const auto opaque=SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE,SDL_BLENDFACTOR_ZERO,SDL_BLENDOPERATION_ADD,
-            SDL_BLENDFACTOR_ZERO,SDL_BLENDFACTOR_ONE,SDL_BLENDOPERATION_ADD);
-        if(SDL_SetTextureBlendMode(candidate,opaque)!=0) {if(!reuse)SDL_DestroyTexture(candidate);return false;}
-        std::vector<uint8_t> bytes(native->size());
-        if(!native->read(bytes)) {if(!reuse)SDL_DestroyTexture(candidate);return false;}
+        if(!reuse) {
+            const auto opaque=SDL_ComposeCustomBlendMode(SDL_BLENDFACTOR_ONE,SDL_BLENDFACTOR_ZERO,SDL_BLENDOPERATION_ADD,
+                SDL_BLENDFACTOR_ZERO,SDL_BLENDFACTOR_ONE,SDL_BLENDOPERATION_ADD);
+            if(SDL_SetTextureBlendMode(candidate,opaque)!=0) {SDL_DestroyTexture(candidate);return false;}
+        }
+        const uint8_t* pixels=readable->mapped_bytes();
+        if(!pixels) {
+            if(upload_scratch_.size()!=readable->size())upload_scratch_.resize(readable->size());
+            if(!readable->read(upload_scratch_)) {if(!reuse)SDL_DestroyTexture(candidate);return false;}
+            pixels=upload_scratch_.data();
+        }
         invalidate();
-        if(SDL_UpdateTexture(candidate,nullptr,bytes.data(),width*4)!=0) {
+        if(SDL_UpdateTexture(candidate,nullptr,pixels,width*4)!=0) {
             if(!reuse)SDL_DestroyTexture(candidate);return false;
         }
         if(!reuse) {SDL_DestroyTexture(texture_);texture_=candidate;}
         SDL_DestroyTexture(raw_texture_);raw_texture_=nullptr;
         renderer_=renderer;width_=width;height_=height;invalidate();
-        native_display_=true;raw_owner_=std::move(native);valid_=true;++generation_;return true;
+        native_display_=true;metal_bridged_=false;raw_owner_=std::move(readable);valid_=true;++generation_;return true;
     }
     bool has_raw_pixels() const { return valid_ && (raw_owner_ || (raw_valid_ && raw_texture_)); }
+    bool read_raw_storage(std::shared_ptr<GpuPixelStorage>& storage,int& width,int& height) const {
+        if(!valid_ || !raw_owner_)return false;
+        storage=raw_owner_;width=width_;height=height_;return true;
+    }
     bool read_raw_pixels(std::vector<uint8_t>& pixels,int& width,int& height) const {
         if(!has_raw_pixels())return false;
         if(raw_owner_) {
@@ -100,8 +123,17 @@ public:
         pixels=std::move(result);width=width_;height=height_;return true;
     }
     bool draw(int shake_x, int shake_y) const {
+        if (!valid_) return false;
+        if (metal_bridged_ && raw_owner_) {
+            if (metal_frame_bridge_draw(renderer_, *raw_owner_, width_, height_, shake_x, shake_y)) {
+                in_flight_[in_flight_next_] = raw_owner_;
+                in_flight_next_ = (in_flight_next_ + 1U) % in_flight_.size();
+                return true;
+            }
+            if (!ensure_fallback_texture()) return false;
+        }
         const SDL_Rect destination{shake_x, shake_y, width_, height_};
-        return valid_ && SDL_RenderCopy(renderer_, texture_, nullptr, &destination) == 0;
+        return texture_ && SDL_RenderCopy(renderer_, texture_, nullptr, &destination) == 0;
     }
     std::optional<CaptureKey> capture_key(int shake_x, int shake_y) const {
         if (!valid_) return std::nullopt;
@@ -129,15 +161,41 @@ public:
     void mark_presented(const CaptureKey& key) { presented_ = key; }
     void record_capture_reuse() { ++capture_reuses_; }
     uint64_t capture_reuses() const { return capture_reuses_; }
-    void invalidate() { valid_ = false; raw_valid_=false; raw_owner_.reset(); presented_.reset(); }
-    void reset() { invalidate(); SDL_DestroyTexture(texture_);SDL_DestroyTexture(raw_texture_); texture_ = nullptr;raw_texture_=nullptr;native_display_=false; }
+    void invalidate() { valid_ = false; raw_valid_=false; metal_bridged_=false; raw_owner_.reset(); presented_.reset(); }
+    void reset() { invalidate(); in_flight_.fill({}); SDL_DestroyTexture(texture_);SDL_DestroyTexture(raw_texture_); texture_ = nullptr;raw_texture_=nullptr;native_display_=false; }
 private:
-    SDL_Texture* texture_ = nullptr;
+    bool ensure_fallback_texture() const {
+        if (!raw_owner_ || !renderer_ || width_ <= 0 || height_ <= 0) return false;
+        if (!texture_) {
+            texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_BGRA32,
+                SDL_TEXTUREACCESS_STATIC, width_, height_);
+            if (!texture_) return false;
+            const auto opaque = SDL_ComposeCustomBlendMode(
+                SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ZERO, SDL_BLENDOPERATION_ADD,
+                SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD);
+            if (SDL_SetTextureBlendMode(texture_, opaque) != 0) {
+                SDL_DestroyTexture(texture_);
+                texture_ = nullptr;
+                return false;
+            }
+        }
+        const uint8_t* pixels = raw_owner_->mapped_bytes();
+        if (!pixels) {
+            if (upload_scratch_.size() != raw_owner_->size()) upload_scratch_.resize(raw_owner_->size());
+            if (!raw_owner_->read(upload_scratch_)) return false;
+            pixels = upload_scratch_.data();
+        }
+        return SDL_UpdateTexture(texture_, nullptr, pixels, width_ * 4) == 0;
+    }
+    mutable SDL_Texture* texture_ = nullptr;
     SDL_Texture* raw_texture_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
     int width_=0,height_=0;
-    bool valid_=false,raw_valid_=false,native_display_=false;
+    bool valid_=false,raw_valid_=false,native_display_=false,metal_bridged_=false;
     std::shared_ptr<GpuPixelStorage> raw_owner_;
+    mutable std::array<std::shared_ptr<GpuPixelStorage>,3> in_flight_{};
+    mutable size_t in_flight_next_=0;
+    mutable std::vector<uint8_t> upload_scratch_;
     uint64_t generation_=0;
     uint64_t capture_reuses_=0;
     std::optional<CaptureKey> presented_;

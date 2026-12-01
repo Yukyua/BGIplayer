@@ -46,6 +46,8 @@ struct BackgroundMaskPixels {
     uint32_t left, top, right, bottom, source_left, source_top, mask_left, mask_top;
     std::array<int32_t,256> factors;
     uint32_t shift;
+    std::shared_ptr<GpuPixelStorage> source_storage{};
+    std::shared_ptr<GpuPixelStorage> mask_storage{};
 };
 struct LayerCompositePixels {
     GlyphBitmapView destination, source; // equally sized, pre-clipped views
@@ -132,6 +134,8 @@ public:
     // Failure never publishes a partial result to CPU destination storage.
     PixelKernelResult layer_composite_batch(std::span<const LayerCompositePixels> layers);
     PixelKernelResult background_mask(const BackgroundMaskPixels& pixels);
+    std::shared_ptr<GpuPixelStorage> resident_background_mask(const BackgroundMaskPixels& pixels,
+        std::shared_ptr<GpuPixelStorage> destination);
     PixelKernelResult pixel_transfer(const PixelTransferPixels& pixels);
     std::shared_ptr<GpuPixelStorage> resident_transfer(const PixelTransferPixels& pixels,
         std::shared_ptr<GpuPixelStorage> destination);
@@ -164,6 +168,8 @@ std::shared_ptr<GpuPixelStorage> compose_host_resident_effector_blur(const Effec
     std::shared_ptr<GpuPixelStorage> destination);
 // Fast-policy dispatch, but integer mask results retain exact CPU byte values.
 PixelKernelResult compose_host_fast_background_mask(const BackgroundMaskPixels& pixels);
+std::shared_ptr<GpuPixelStorage> compose_host_resident_background_mask(const BackgroundMaskPixels& pixels,
+    std::shared_ptr<GpuPixelStorage> destination);
 PixelKernelResult compose_host_layer_composite(const LayerCompositePixels& pixels);
 bool valid_layer_composite_batch(std::span<const LayerCompositePixels> layers);
 PixelKernelResult compose_host_layer_composite_batch(std::span<const LayerCompositePixels> layers);

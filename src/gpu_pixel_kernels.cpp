@@ -31,6 +31,7 @@ PixelKernelResult GpuPixelKernels::affine(const AffinePixels&) { return {}; }
 PixelKernelResult GpuPixelKernels::layer_composite(const LayerCompositePixels&) { return {}; }
 PixelKernelResult GpuPixelKernels::layer_composite_batch(std::span<const LayerCompositePixels>) { return {}; }
 PixelKernelResult GpuPixelKernels::background_mask(const BackgroundMaskPixels&) { return {}; }
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_background_mask(const BackgroundMaskPixels&,std::shared_ptr<GpuPixelStorage>) { return {}; }
 GpuPixelKernels::GpuPixelKernels(bool) : impl_(std::make_unique<Impl>()) {}
 GpuPixelKernels::~GpuPixelKernels() = default;
 bool GpuPixelKernels::available() const { return false; }
@@ -155,6 +156,17 @@ PixelKernelResult compose_host_fast_background_mask(const BackgroundMaskPixels& 
     if(!fast_rendering_enabled() || !choose_gpu(pixels,1024U*768U))return {};
     auto result=backend(true).background_mask(p);
     return result.success?record("background_mask",result,pixels):result;
+}
+std::shared_ptr<GpuPixelStorage> compose_host_resident_background_mask(const BackgroundMaskPixels& p,
+        std::shared_ptr<GpuPixelStorage> destination) {
+    if(p.left>=p.right || p.top>=p.bottom || !destination || !p.source_storage || !p.mask_storage)return {};
+    const uint64_t pixels=uint64_t(p.right-p.left)*(p.bottom-p.top);
+    if(!choose_gpu(pixels,16384U))return {};
+    const auto start=debug_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    auto result=backend(true).resident_background_mask(p,std::move(destination));
+    if(result)record("resident_background_mask",{true,true,debug_enabled()?static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count()):0},pixels);
+    return result;
 }
 
 PixelKernelResult compose_host_layer_composite(const LayerCompositePixels& p) {

@@ -15,6 +15,7 @@ public:
     virtual const void* native_handle(std::string_view) const { return nullptr; }
     [[nodiscard]] virtual size_t resident_bytes() const { return size(); }
     virtual bool read(std::span<uint8_t> destination) const=0;
+    virtual const uint8_t* mapped_bytes() const { return nullptr; }
     virtual bool fast_ranges() const { return false; }
     virtual bool read_range(size_t offset,std::span<uint8_t> out) const {
         if(offset>size() || out.size()>size()-offset)return false;

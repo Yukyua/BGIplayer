@@ -622,6 +622,7 @@ PixelKernelResult GpuPixelKernels::background_mask(const BackgroundMaskPixels& p
  for(auto f:p.factors)if(f< -1||f>32767)return {};
  std::vector<uint32_t>a(320);a[0]=4;a[1]=p.right-p.left;a[2]=p.bottom-p.top;a[3]=p.destination.stride;a[4]=p.source.stride;a[5]=p.mask.stride;a[6]=p.destination.byte_offset;a[7]=p.source.byte_offset;a[8]=p.mask.byte_offset;a[26]=p.left;a[27]=p.top;a[28]=p.source_top;a[29]=p.mask_left;a[30]=p.mask_top;a[31]=p.source_left;a[32]=p.shift;for(unsigned i=0;i<256;++i)a[64+i]=uint32_t(p.factors[i]);return impl_->device->dispatch(p.destination.pixels,p.source.pixels,p.mask.pixels,a);
 }
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_background_mask(const BackgroundMaskPixels&,std::shared_ptr<GpuPixelStorage>){return {};}
 PixelKernelResult GpuPixelKernels::pixel_transfer(const PixelTransferPixels& p){
  auto storage=gles_storage(p.source_storage,impl_->device);
  if(p.source_storage&&(!storage||!storage->compatible(impl_->device)||!p.source.pixels.empty()))return {};

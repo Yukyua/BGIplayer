@@ -97,4 +97,37 @@ bool compose_original_background_mask(GlyphBitmapView destination,
     }
     return true;
 }
+std::shared_ptr<GpuPixelStorage> compose_resident_original_background_mask(
+    GlyphBitmapView destination, GlyphBitmapView source, GlyphBitmapView mask,
+    std::shared_ptr<GpuPixelStorage> destination_storage,
+    std::shared_ptr<GpuPixelStorage> source_storage,
+    std::shared_ptr<GpuPixelStorage> mask_storage,
+    int32_t x, int32_t y, int32_t mask_left, int32_t mask_top,
+    uint32_t mode, uint32_t opacity) {
+    if (!destination_storage || !source_storage || !mask_storage ||
+        destination.format != 1U || source.format != 1U || mask.format != 3U ||
+        destination.bytes_per_pixel != 4U || source.bytes_per_pixel != 4U ||
+        mask.bytes_per_pixel != 1U || opacity > 256U) return {};
+    const bool periodic=mode>=8U;
+    const auto variant=mode&7U;
+    const uint32_t bias=periodic?256U-2U*opacity:256U+~(1U<<variant)*opacity;
+    const auto* weights=periodic?&periodic_weights()[variant]:nullptr;
+    const int64_t left=std::max({int64_t{0},int64_t(x),-int64_t(mask_left)});
+    const int64_t right=std::min({int64_t(destination.width),int64_t(x)+source.width,
+        int64_t(mask.width)-mask_left});
+    const int64_t top=std::max({int64_t{0},int64_t(y),-int64_t(mask_top)});
+    const int64_t bottom=std::min({int64_t(destination.height),int64_t(y)+source.height,
+        int64_t(mask.height)-mask_top});
+    if(left>=right || top>=bottom)return destination_storage;
+    BackgroundMaskPixels pixels{destination,source,mask,
+        uint32_t(left),uint32_t(top),uint32_t(right),uint32_t(bottom),
+        uint32_t(left-x),uint32_t(top-y),uint32_t(left+mask_left),uint32_t(top+mask_top),
+        {},periodic?12U:7U,std::move(source_storage),std::move(mask_storage)};
+    for(uint32_t value=0;value<256;++value) {
+        const int32_t threshold=static_cast<int32_t>((value<<(periodic?0U:variant))+bias);
+        pixels.factors[value]=threshold<=0?0:threshold>=256?-1:
+            periodic?(*weights)[threshold]:threshold>>1;
+    }
+    return compose_host_resident_background_mask(pixels,std::move(destination_storage));
+}
 }

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 
 namespace bgiplayer {
@@ -353,8 +354,80 @@ kernel void background_mask(device uchar* dst [[buffer(0)]],
         dst[di+c]=uchar(clamp(old+floor_shift(delta*factor,p.shift),0,255));
     }
 }
+kernel void background_mask_out(device uchar4* out [[buffer(0)]],device const uchar4* dst [[buffer(1)]],
+    device const uchar* src [[buffer(2)]],device const uchar* mask [[buffer(3)]],
+    constant MaskParameters& p [[buffer(4)]],constant int* factors [[buffer(5)]],
+    uint2 tid [[thread_position_in_grid]]) {
+    if(tid.x>=p.width || tid.y>=p.height)return;
+    uint idx=tid.y*p.width+tid.x;
+    uint mi=p.moff+(p.my+tid.y)*p.ms+p.mx+tid.x;
+    int factor=factors[mask[mi]];
+    if(factor==0){out[idx]=dst[idx];return;}
+    uint si=p.soff+(p.sy+tid.y)*p.ss+(p.sx+tid.x)*4u;
+    uchar4 s_px=uchar4(src[si],src[si+1u],src[si+2u],src[si+3u]);
+    if(factor<0){out[idx]=s_px;return;}
+    uchar4 d_px=dst[idx];
+    for(uint c=0;c<3;++c) {
+        int old=int(d_px[c]),delta=int(s_px[c])-old;
+        d_px[c]=uchar(clamp(old+floor_shift(delta*factor,p.shift),0,255));
+    }
+    out[idx]=d_px;
+}
 
 struct Transfer { uint ds,ss,d0,s0,width,height,df,sf,op,parameter,color; };
+kernel void pixel_transfer_out(device uchar4* out [[buffer(0)]],device const uchar4* dst [[buffer(1)]],
+    device const uchar* src [[buffer(2)]],constant Transfer& p [[buffer(3)]],
+    uint2 t [[thread_position_in_grid]]) {
+    if(t.x>=p.width || t.y>=p.height)return;
+    uint idx=t.y*p.width+t.x;
+    if(p.op==5u){out[idx]=uchar4(0);return;}
+    if(p.op==3u) {
+        uchar4 d_px=dst[idx];
+        for(uint c=0;c<3u;++c)
+            d_px[c]=uchar((uint(d_px[c])*(256u-p.parameter)+((p.color>>(c*8u))&255u)*p.parameter)>>8u);
+        if(p.color==0u && p.parameter!=0u)d_px.w=0;
+        out[idx]=d_px;
+        return;
+    }
+    uint s=p.s0+t.y*p.ss+t.x*4u;
+    uchar4 s_px=((p.s0|p.ss)&3u)==0u
+        ? *(device const uchar4*)(src+s)
+        : uchar4(src[s],src[s+1u],src[s+2u],src[s+3u]);
+    if(p.op==0u) {
+        uchar4 r=s_px;
+        if(p.df==2u && p.sf==1u)r.w=255;
+        if(p.df==1u && p.sf==2u) {
+            uint a=uint(s_px.w)>>1u;if(a==127u)a=128u;
+            r.x=uchar((uint(s_px.x)*a)>>7u);
+            r.y=uchar((uint(s_px.y)*a)>>7u);
+            r.z=uchar((uint(s_px.z)*a)>>7u);
+            r.w=0;
+        }
+        out[idx]=r;
+        return;
+    }
+    if(p.op==1u) {
+        uint scale=256u-p.parameter;
+        out[idx]=uchar4((uint4(s_px)*scale)>>8u);
+        return;
+    }
+    uchar4 d_px=dst[idx];
+    uchar4 r;
+    if(p.op==2u) {
+        int factor=int(p.parameter>>1u);
+        for(uint c=0;c<4u;++c) {
+            int a=int(s_px[c]),b=int(d_px[c]);
+            r[c]=uchar(a+floor_shift((b-a)*factor,7u));
+        }
+    } else {
+        int factor=int(((uint(s_px.w)>>1u)*(256u-p.parameter))>>8u);
+        for(uint c=0;c<4u;++c) {
+            int a=int(s_px[c]),b=int(d_px[c]);
+            r[c]=uchar(b+floor_shift((a-b)*factor,7u));
+        }
+    }
+    out[idx]=r;
+}
 kernel void pixel_transfer(device uchar* dst [[buffer(0)]],device const uchar* src [[buffer(1)]],
     constant Transfer& p [[buffer(2)]],uint2 t [[thread_position_in_grid]]) {
     if(t.x>=p.width || t.y>=p.height)return;
@@ -441,13 +514,59 @@ public:
     }
     ~MetalBgCoefficientWorkspace() override {[buffer release];}
 };
+class MetalSharedBufferPool {
+    static constexpr size_t kMaxBuffers=16;
+    static constexpr size_t kMaxTotalBytes=96U*1024U*1024U;
+    std::mutex mutex_;
+    std::vector<id<MTLBuffer>> buffers_;
+    size_t total_bytes_=0;
+public:
+    ~MetalSharedBufferPool() {
+        std::lock_guard lock(mutex_);
+        for(id<MTLBuffer> b:buffers_)[b release];
+        buffers_.clear();total_bytes_=0;
+    }
+    id<MTLBuffer> acquire(id<MTLDevice> device,size_t bytes) {
+        if(bytes>=4096) {
+            std::lock_guard lock(mutex_);
+            for(size_t i=buffers_.size();i>0;--i) {
+                id<MTLBuffer> b=buffers_[i-1];
+                if(b.device==device && [b length]==bytes) {
+                    buffers_.erase(buffers_.begin()+static_cast<std::ptrdiff_t>(i-1));
+                    total_bytes_-=bytes;
+                    return b;
+                }
+            }
+        }
+        return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    }
+    void recycle(id<MTLBuffer> buffer) {
+        if(!buffer)return;
+        const size_t bytes=[buffer length];
+        if([buffer storageMode]==MTLStorageModeShared && bytes>=4096 && bytes<=kMaxTotalBytes) {
+            std::lock_guard lock(mutex_);
+            if(buffers_.size()<kMaxBuffers && total_bytes_+bytes<=kMaxTotalBytes) {
+                buffers_.push_back(buffer);total_bytes_+=bytes;return;
+            }
+        }
+        [buffer release];
+    }
+};
+MetalSharedBufferPool& shared_buffer_pool(){static MetalSharedBufferPool pool;return pool;}
 class MetalPixelStorage final : public GpuPixelStorage {
 public:
-    id<MTLDevice> device;id<MTLCommandQueue> queue;id<MTLBuffer> buffer;
-    MetalPixelStorage(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLBuffer> b):
-        device([d retain]),queue([q retain]),buffer([b retain]) {}
-    ~MetalPixelStorage() override {[buffer release];[queue release];[device release];}
+    id<MTLDevice> device;id<MTLCommandQueue> queue;id<MTLBuffer> buffer;bool pooled;
+    MetalPixelStorage(id<MTLDevice> d,id<MTLCommandQueue> q,id<MTLBuffer> b,bool allow_pool=true):
+        device([d retain]),queue([q retain]),buffer([b retain]),pooled(allow_pool) {}
+    ~MetalPixelStorage() override {
+        if(pooled)shared_buffer_pool().recycle(buffer);
+        else [buffer release];
+        [queue release];[device release];
+    }
     size_t size() const override {return [buffer length];}
+    const uint8_t* mapped_bytes() const override {
+        return [buffer storageMode]==MTLStorageModeShared?static_cast<const uint8_t*>([buffer contents]):nullptr;
+    }
     const void* native_handle(std::string_view kind) const override {
         if(kind=="metal-buffer")return static_cast<const void*>(buffer);
         if(kind=="metal-queue")return static_cast<const void*>(queue);
@@ -504,7 +623,7 @@ std::shared_ptr<MetalPixelStorage> metal_storage(const std::shared_ptr<GpuPixelS
         if(const void* native=value->native_handle("metal-buffer")) {
             auto buffer=(id<MTLBuffer>)native;
             auto queue=(id<MTLCommandQueue>)value->native_handle("metal-queue");
-            if(buffer && queue && queue.device==buffer.device && [buffer length]>=value->size())return std::make_shared<MetalPixelStorage>(buffer.device,queue,buffer);
+            if(buffer && queue && queue.device==buffer.device && [buffer length]>=value->size())return std::make_shared<MetalPixelStorage>(buffer.device,queue,buffer,false);
         }
         return allow_concrete?std::dynamic_pointer_cast<MetalPixelStorage>(value->concrete_storage()):nullptr;
     }
@@ -516,14 +635,29 @@ struct GpuPixelKernels::Impl {
     id<MTLCommandQueue> queue=nil;
     id<MTLComputePipelineState> bg_idct=nil,bg_color=nil;
     bool bg_attempted=false;
-    id<MTLComputePipelineState> pipeline=nil,crossfade_pipeline=nil,affine_pipeline=nil,mask_pipeline=nil,layer_pipeline=nil,transfer_pipeline=nil;
+    id<MTLComputePipelineState> pipeline=nil,crossfade_pipeline=nil,affine_pipeline=nil,mask_pipeline=nil,mask_out_pipeline=nil,layer_pipeline=nil,transfer_pipeline=nil,transfer_out_pipeline=nil;
     id<MTLComputePipelineState> blur_horizontal=nil,blur_vertical=nil,blur_horizontal_pixels=nil,blur_vertical_pixels=nil,displacement_pipeline=nil,vector_pipeline=nil,transform_pipeline=nil,temporal_pipeline=nil,temporal_retain_pipeline=nil;
     id<MTLBuffer> destination=nil,source=nil,second=nil,auxiliary=nil;
+    id<MTLBuffer> corrections_buffer=nil;const uint8_t* corrections_key=nullptr;size_t corrections_size=0;
+    id<MTLBuffer> bg_tables_buffer=nil;
+    id<MTLBuffer> ensure_corrections(std::span<const uint8_t> table) {
+        if(corrections_buffer && corrections_key==table.data() && corrections_size==table.size())
+            return corrections_buffer;
+        if(!corrections_buffer || [corrections_buffer length]<table.size()) {
+            [corrections_buffer release];
+            corrections_buffer=[device newBufferWithLength:table.size() options:MTLResourceStorageModeShared];
+        }
+        if(!corrections_buffer)return nil;
+        std::memcpy([corrections_buffer contents],table.data(),table.size());
+        corrections_key=table.data();corrections_size=table.size();
+        return corrections_buffer;
+    }
     ~Impl() {
+        [bg_tables_buffer release];[corrections_buffer release];
         [bg_idct release];[bg_color release];
         [blur_horizontal release];[blur_vertical release];[displacement_pipeline release];[vector_pipeline release];[transform_pipeline release];[temporal_pipeline release];[temporal_retain_pipeline release];[auxiliary release];
         [blur_horizontal_pixels release];[blur_vertical_pixels release];
-        [source release];[second release];[destination release];[pipeline release];[crossfade_pipeline release];[affine_pipeline release];[mask_pipeline release];[layer_pipeline release];[transfer_pipeline release];[queue release];[device release];
+        [source release];[second release];[destination release];[pipeline release];[crossfade_pipeline release];[affine_pipeline release];[mask_pipeline release];[mask_out_pipeline release];[layer_pipeline release];[transfer_pipeline release];[transfer_out_pipeline release];[queue release];[device release];
     }
 };
 GpuPixelKernels::GpuPixelKernels(bool enabled) : impl_(std::make_unique<Impl>()) {
@@ -551,11 +685,17 @@ GpuPixelKernels::GpuPixelKernels(bool enabled) : impl_(std::make_unique<Impl>())
         function=[library newFunctionWithName:@"background_mask"];
         impl_->mask_pipeline=[impl_->device newComputePipelineStateWithFunction:function error:&error];
         [function release];
+        function=[library newFunctionWithName:@"background_mask_out"];
+        impl_->mask_out_pipeline=[impl_->device newComputePipelineStateWithFunction:function error:&error];
+        [function release];
         function=[library newFunctionWithName:@"layer_composite"];
         impl_->layer_pipeline=[impl_->device newComputePipelineStateWithFunction:function error:&error];
         [function release];
         function=[library newFunctionWithName:@"pixel_transfer"];
         impl_->transfer_pipeline=[impl_->device newComputePipelineStateWithFunction:function error:&error];
+        [function release];
+        function=[library newFunctionWithName:@"pixel_transfer_out"];
+        impl_->transfer_out_pipeline=[impl_->device newComputePipelineStateWithFunction:function error:&error];
         [function release];
         function=[library newFunctionWithName:@"effector_horizontal"];
         impl_->blur_horizontal=[impl_->device newComputePipelineStateWithFunction:function error:&error];
@@ -659,7 +799,7 @@ kernel void bg_color(device uint* output [[buffer(0)]],device const uint* sample
             std::memset(alpha.contents,0,4);
             if(!p.alpha.empty())std::memcpy(static_cast<uint8_t*>(alpha.contents)+4,p.alpha.data(),p.alpha.size());
         }
-        id<MTLBuffer> output=[[state.device newBufferWithLength:bytes options:MTLResourceStorageModeShared] autorelease];
+        id<MTLBuffer> output=[shared_buffer_pool().acquire(state.device,bytes) autorelease];
         if(!coeff || !table || !samples || !alpha || !output)return {};
         const auto prepared=timing?Clock::now():Clock::time_point{};
         id<MTLCommandBuffer> command=[state.queue commandBuffer];if(!command)return {};
@@ -673,8 +813,8 @@ kernel void bg_color(device uint* output [[buffer(0)]],device const uint* sample
         [encoder setBuffer:coeff offset:0 atIndex:1];[encoder setBuffer:table offset:0 atIndex:2];
         [encoder setBuffer:alpha offset:0 atIndex:3];[encoder setBytes:idct_shape.data() length:sizeof(idct_shape) atIndex:4];
         [encoder setThreadgroupMemoryLength:256*sizeof(float) atIndex:0];
-        [encoder dispatchThreadgroups:MTLSizeMake(groups_x,groups_y,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];[encoder endEncoding];
-        encoder=[command computeCommandEncoder];if(!encoder)return {};
+        [encoder dispatchThreadgroups:MTLSizeMake(groups_x,groups_y,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        {id<MTLResource> res=samples;[encoder memoryBarrierWithResources:&res count:1];}
         const std::array<uint32_t,4> color_shape{p.width,p.height,blocks_x,p.alpha.empty()?0U:1U};
         [encoder setComputePipelineState:state.bg_color];[encoder setBuffer:output offset:0 atIndex:0];
         [encoder setBuffer:samples offset:0 atIndex:1];[encoder setBuffer:table offset:0 atIndex:2];
@@ -947,11 +1087,11 @@ PixelKernelResult GpuPixelKernels::layer_composite(const LayerCompositePixels& p
             if(b && [b length]>=size)return true;
             [b release];b=[impl_->device newBufferWithLength:size options:MTLResourceStorageModeShared];return b!=nil;
         };
+        id<MTLBuffer> corrections=impl_->ensure_corrections(p.reciprocal_corrections);
         if(!ensure(impl_->destination,p.destination.pixels.size()) ||
-            (!resident && !ensure(impl_->source,p.source.pixels.size())) || !ensure(impl_->second,p.reciprocal_corrections.size()))return result;
+            (!resident && !ensure(impl_->source,p.source.pixels.size())) || !corrections)return result;
         std::memcpy([impl_->destination contents],p.destination.pixels.data(),p.destination.pixels.size());
         if(!resident)std::memcpy([impl_->source contents],p.source.pixels.data(),p.source.pixels.size());
-        std::memcpy([impl_->second contents],p.reciprocal_corrections.data(),p.reciprocal_corrections.size());
         if(timing)result.upload_ns=elapsed(upload);
         const auto wait=timing?Clock::now():Clock::time_point{};
         id<MTLCommandBuffer> command=[impl_->queue commandBuffer];
@@ -962,7 +1102,7 @@ PixelKernelResult GpuPixelKernels::layer_composite(const LayerCompositePixels& p
         [encoder setComputePipelineState:impl_->layer_pipeline];
         [encoder setBuffer:impl_->destination offset:0 atIndex:0];
         [encoder setBuffer:resident?resident->buffer:impl_->source offset:0 atIndex:1];
-        [encoder setBuffer:impl_->second offset:0 atIndex:2];
+        [encoder setBuffer:corrections offset:0 atIndex:2];
         [encoder setBytes:args length:sizeof(args) atIndex:3];
         [encoder dispatchThreads:MTLSizeMake((p.destination.width+1U)/2U,p.destination.height,1)
             threadsPerThreadgroup:MTLSizeMake(16,16,1)];
@@ -993,28 +1133,31 @@ PixelKernelResult GpuPixelKernels::layer_composite_batch(std::span<const LayerCo
             if(b && [b length]>=size)return true;
             [b release];b=[impl_->device newBufferWithLength:size options:MTLResourceStorageModeShared];return b!=nil;
         };
-        if(!ensure(impl_->destination,first.destination.pixels.size()) || !ensure(impl_->second,65536))return result;
+        id<MTLBuffer> corrections=impl_->ensure_corrections(first.reciprocal_corrections);
+        if(!ensure(impl_->destination,first.destination.pixels.size()) || !corrections)return result;
         std::memcpy([impl_->destination contents],first.destination.pixels.data(),first.destination.pixels.size());
-        std::memcpy([impl_->second contents],first.reciprocal_corrections.data(),65536);
         if(timing)result.upload_ns=elapsed(upload);
         const auto wait=timing?Clock::now():Clock::time_point{};
-        id<MTLCommandBuffer> command=[impl_->queue commandBuffer];if(!command)return result;
+        id<MTLCommandBuffer> command=[impl_->queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
+        if(!command || !encoder)return result;
+        [encoder setComputePipelineState:impl_->layer_pipeline];
+        [encoder setBuffer:impl_->destination offset:0 atIndex:0];
+        [encoder setBuffer:corrections offset:0 atIndex:2];
         for(size_t i=0;i<layers.size();++i) {
+            if(i>0) {
+                id<MTLResource> res=impl_->destination;
+                [encoder memoryBarrierWithResources:&res count:1];
+            }
             const auto& p=layers[i];
-            // Separate encoders preserve read-after-write ordering for
-            // overlapping icons without a CPU round trip between them.
-            id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];if(!encoder)return result;
             const uint32_t args[]={p.destination.stride,p.source.stride,p.destination.byte_offset,
                 p.source.byte_offset,p.destination.width,p.destination.height,p.destination.format};
-            [encoder setComputePipelineState:impl_->layer_pipeline];
-            [encoder setBuffer:impl_->destination offset:0 atIndex:0];
             [encoder setBuffer:sources[i]->buffer offset:0 atIndex:1];
-            [encoder setBuffer:impl_->second offset:0 atIndex:2];
             [encoder setBytes:args length:sizeof(args) atIndex:3];
             [encoder dispatchThreads:MTLSizeMake((p.destination.width+1U)/2U,p.destination.height,1)
                 threadsPerThreadgroup:MTLSizeMake(16,16,1)];
-            [encoder endEncoding];
         }
+        [encoder endEncoding];
         [command commit];[command waitUntilCompleted];
         if(timing)result.wait_ns=elapsed(wait);
         if([command status]!=MTLCommandBufferStatusCompleted)return result;
@@ -1279,10 +1422,12 @@ std::vector<std::shared_ptr<GpuPixelStorage>> GpuPixelKernels::store_pixels_batc
         @autoreleasepool {
             for(size_t n=0;n<pixels.size();++n) {
                 const auto bytes=pixels[n];if(bytes.empty())continue;
-                id<MTLBuffer> buffer=[impl_->device newBufferWithBytes:bytes.data() length:bytes.size()
-                    options:MTLResourceStorageModeShared];
-                if(buffer)result[n]=std::make_shared<MetalPixelStorage>(impl_->device,impl_->queue,buffer);
-                [buffer release];
+                id<MTLBuffer> buffer=shared_buffer_pool().acquire(impl_->device,bytes.size());
+                if(buffer) {
+                    std::memcpy([buffer contents],bytes.data(),bytes.size());
+                    result[n]=std::make_shared<MetalPixelStorage>(impl_->device,impl_->queue,buffer);
+                    [buffer release];
+                }
             }
         }
         return result;
@@ -1360,35 +1505,54 @@ std::shared_ptr<GpuPixelStorage> resident_bitmap_operation(State& state,
         p.destination.stride==p.source.stride && p.destination.stride==uint64_t(p.destination.width)*4 &&
         dst->size()==src->size() && uint64_t(p.destination.height)*p.destination.stride==dst->size())return p.source_storage;
     @autoreleasepool {
-        id<MTLBuffer> output=[state.device newBufferWithLength:dst->size() options:MTLResourceStorageModeShared];
+        id<MTLBuffer> output=shared_buffer_pool().acquire(state.device,dst->size());
         if(!output)return {};
         id<MTLCommandBuffer> command=[state.queue commandBuffer];
-        id<MTLBlitCommandEncoder> copy=[command blitCommandEncoder];
-        if(!command || !copy){[output release];return {};}
-        [copy copyFromBuffer:dst->buffer sourceOffset:0 toBuffer:output destinationOffset:0 size:dst->size()];
-        [copy endEncoding];
+        if(!command){shared_buffer_pool().recycle(output);return {};}
+        const bool full_frame=!layer &&
+            p.destination.byte_offset==0 && p.destination.stride==uint64_t(p.destination.width)*4 &&
+            dst->size()==uint64_t(p.destination.stride)*p.destination.height;
+        const bool out_of_place=full_frame && state.transfer_out_pipeline!=nil;
+        const bool overwrites_all=out_of_place || (full_frame &&
+            (p.operation==PixelTransferOperation::Copy || p.operation==PixelTransferOperation::FadeSource));
+        if(!overwrites_all) {
+            id<MTLBlitCommandEncoder> copy=[command blitCommandEncoder];
+            if(!copy){shared_buffer_pool().recycle(output);return {};}
+            [copy copyFromBuffer:dst->buffer sourceOffset:0 toBuffer:output destinationOffset:0 size:dst->size()];
+            [copy endEncoding];
+        }
         id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
-        if(!encoder){[output release];return {};}
-        [encoder setBuffer:output offset:0 atIndex:0];
-        [encoder setBuffer:src->buffer offset:0 atIndex:1];
+        if(!encoder){shared_buffer_pool().recycle(output);return {};}
         if(layer) {
-            if(!state.second || [state.second length]<corrections.size()) {
-                [state.second release];state.second=[state.device newBufferWithLength:corrections.size() options:MTLResourceStorageModeShared];
-            }
-            if(!state.second){[encoder endEncoding];[output release];return {};}
-            std::memcpy([state.second contents],corrections.data(),corrections.size());
+            [encoder setBuffer:output offset:0 atIndex:0];
+            [encoder setBuffer:src->buffer offset:0 atIndex:1];
+            id<MTLBuffer> corrections_buf=state.ensure_corrections(corrections);
+            if(!corrections_buf){[encoder endEncoding];shared_buffer_pool().recycle(output);return {};}
             const uint32_t args[]={p.destination.stride,p.source.stride,p.destination.byte_offset,
                 p.source.byte_offset,p.destination.width,p.destination.height,p.destination.format};
             [encoder setComputePipelineState:state.layer_pipeline];
-            [encoder setBuffer:state.second offset:0 atIndex:2];
+            [encoder setBuffer:corrections_buf offset:0 atIndex:2];
             [encoder setBytes:args length:sizeof(args) atIndex:3];
             [encoder dispatchThreads:MTLSizeMake((p.destination.width+1U)/2U,p.destination.height,1)
+                threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+        } else if(out_of_place) {
+            const uint32_t args[]={p.destination.stride,p.source.stride,p.destination.byte_offset,
+                p.source.byte_offset,p.destination.width,p.destination.height,p.destination.format,p.source.format,
+                static_cast<uint32_t>(p.operation),p.parameter,p.color};
+            [encoder setComputePipelineState:state.transfer_out_pipeline];
+            [encoder setBuffer:output offset:0 atIndex:0];
+            [encoder setBuffer:dst->buffer offset:0 atIndex:1];
+            [encoder setBuffer:src->buffer offset:0 atIndex:2];
+            [encoder setBytes:args length:sizeof(args) atIndex:3];
+            [encoder dispatchThreads:MTLSizeMake(p.destination.width,p.destination.height,1)
                 threadsPerThreadgroup:MTLSizeMake(16,16,1)];
         } else {
             const uint32_t args[]={p.destination.stride,p.source.stride,p.destination.byte_offset,
                 p.source.byte_offset,p.destination.width,p.destination.height,p.destination.format,p.source.format,
                 static_cast<uint32_t>(p.operation),p.parameter,p.color};
             [encoder setComputePipelineState:state.transfer_pipeline];
+            [encoder setBuffer:output offset:0 atIndex:0];
+            [encoder setBuffer:src->buffer offset:0 atIndex:1];
             [encoder setBytes:args length:sizeof(args) atIndex:2];
             [encoder dispatchThreads:MTLSizeMake(p.destination.width,p.destination.height,1)
                 threadsPerThreadgroup:MTLSizeMake(16,16,1)];
@@ -1397,7 +1561,9 @@ std::shared_ptr<GpuPixelStorage> resident_bitmap_operation(State& state,
         std::shared_ptr<GpuPixelStorage> result;
         if([command status]==MTLCommandBufferStatusCompleted)
             result=std::make_shared<MetalPixelStorage>(state.device,state.queue,output);
-        [output release];return result;
+        if(result)[output release];
+        else shared_buffer_pool().recycle(output);
+        return result;
     }
 }
 }
@@ -1416,7 +1582,7 @@ namespace bgiplayer {
 std::shared_ptr<GpuPixelStorage> GpuPixelKernels::filled_pixels(size_t bytes,uint32_t value) {
     if(!available() || !bytes || ![impl_->device hasUnifiedMemory])return {};
     @autoreleasepool {
-        id<MTLBuffer> buffer=[impl_->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buffer=shared_buffer_pool().acquire(impl_->device,bytes);
         if(!buffer)return {};
         auto* words=static_cast<uint32_t*>([buffer contents]);
         std::fill_n(words,bytes/4,value);
@@ -1447,29 +1613,33 @@ std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_layers(
         sources.push_back(std::move(source));
     }
     @autoreleasepool {
-        id<MTLBuffer> output=[impl_->device newBufferWithLength:dst->size() options:MTLResourceStorageModeShared];
-        id<MTLBuffer> corrections=[impl_->device newBufferWithBytes:first.reciprocal_corrections.data()
-            length:65536 options:MTLResourceStorageModeShared];
-        if(!output || !corrections){[output release];[corrections release];return {};}
+        id<MTLBuffer> output=shared_buffer_pool().acquire(impl_->device,dst->size());
+        id<MTLBuffer> corrections=impl_->ensure_corrections(first.reciprocal_corrections);
+        if(!output || !corrections){shared_buffer_pool().recycle(output);return {};}
         id<MTLCommandBuffer> command=[impl_->queue commandBuffer];
         id<MTLBlitCommandEncoder> copy=[command blitCommandEncoder];
-        if(!command || !copy){[output release];[corrections release];return {};}
+        if(!command || !copy){shared_buffer_pool().recycle(output);return {};}
         [copy copyFromBuffer:dst->buffer sourceOffset:0 toBuffer:output destinationOffset:0 size:dst->size()];
         [copy endEncoding];
-        bool good=true;
-        for(size_t n=0;n<layers.size();++n) {
-            const auto& p=layers[n];
-            id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
-            if(!encoder){good=false;break;}
-            const uint32_t args[]={p.destination.stride,p.source.stride,p.destination.byte_offset,
-                p.source.byte_offset,p.destination.width,p.destination.height,p.destination.format};
+        id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
+        bool good=encoder!=nil;
+        if(good) {
             [encoder setComputePipelineState:impl_->layer_pipeline];
             [encoder setBuffer:output offset:0 atIndex:0];
-            [encoder setBuffer:sources[n]->buffer offset:0 atIndex:1];
             [encoder setBuffer:corrections offset:0 atIndex:2];
-            [encoder setBytes:args length:sizeof(args) atIndex:3];
-            [encoder dispatchThreads:MTLSizeMake((p.destination.width+1U)/2U,p.destination.height,1)
-                threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+            for(size_t n=0;n<layers.size();++n) {
+                if(n>0) {
+                    id<MTLResource> res=output;
+                    [encoder memoryBarrierWithResources:&res count:1];
+                }
+                const auto& p=layers[n];
+                const uint32_t args[]={p.destination.stride,p.source.stride,p.destination.byte_offset,
+                    p.source.byte_offset,p.destination.width,p.destination.height,p.destination.format};
+                [encoder setBuffer:sources[n]->buffer offset:0 atIndex:1];
+                [encoder setBytes:args length:sizeof(args) atIndex:3];
+                [encoder dispatchThreads:MTLSizeMake((p.destination.width+1U)/2U,p.destination.height,1)
+                    threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+            }
             [encoder endEncoding];
         }
         std::shared_ptr<GpuPixelStorage> result;
@@ -1478,7 +1648,9 @@ std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_layers(
             if([command status]==MTLCommandBufferStatusCompleted)
                 result=std::make_shared<MetalPixelStorage>(impl_->device,impl_->queue,output);
         }
-        [output release];[corrections release];return result;
+        if(result)[output release];
+        else shared_buffer_pool().recycle(output);
+        return result;
     }
 }
 }
@@ -1493,15 +1665,15 @@ std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_affine(
     if(!dst || !src || dst->device!=impl_->device || src->device!=impl_->device ||
         [dst->buffer length]<previous->size() || [src->buffer length]<p.source_storage->size())return {};
     @autoreleasepool {
-        id<MTLBuffer> output=[impl_->device newBufferWithLength:previous->size() options:MTLResourceStorageModeShared];
+        id<MTLBuffer> output=shared_buffer_pool().acquire(impl_->device,previous->size());
         if(!output)return {};
         id<MTLCommandBuffer> command=[impl_->queue commandBuffer];
         id<MTLBlitCommandEncoder> copy=[command blitCommandEncoder];
-        if(!command || !copy){[output release];return {};}
+        if(!command || !copy){shared_buffer_pool().recycle(output);return {};}
         [copy copyFromBuffer:dst->buffer sourceOffset:0 toBuffer:output destinationOffset:0 size:previous->size()];
         [copy endEncoding];
         id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
-        if(!encoder){[output release];return {};}
+        if(!encoder){shared_buffer_pool().recycle(output);return {};}
         const uint32_t args[]={p.destination_width,p.destination_height,p.destination_stride,
             p.source_width,p.source_height,p.source_stride,uint32_t(p.matrix[0]),uint32_t(p.matrix[1]),
             uint32_t(p.matrix[2]),uint32_t(p.matrix[3]),uint32_t(p.matrix[4]),uint32_t(p.matrix[5]),
@@ -1514,7 +1686,9 @@ std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_affine(
         std::shared_ptr<GpuPixelStorage> result;
         if([command status]==MTLCommandBufferStatusCompleted)
             result=std::make_shared<MetalPixelStorage>(impl_->device,impl_->queue,output);
-        [output release];return result;
+        if(result)[output release];
+        else shared_buffer_pool().recycle(output);
+        return result;
     }
 }
 std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_blur(
@@ -1535,16 +1709,16 @@ std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_blur(
             }
             if(!impl_->second)return {};
         }
-        id<MTLBuffer> output=[impl_->device newBufferWithLength:previous->size() options:MTLResourceStorageModeShared];
+        id<MTLBuffer> output=shared_buffer_pool().acquire(impl_->device,previous->size());
         if(!output)return {};
         id<MTLCommandBuffer> command=[impl_->queue commandBuffer];
-        if(!command){[output release];return {};}
+        if(!command){shared_buffer_pool().recycle(output);return {};}
         const bool overwrites_all=p.destination.byte_offset==0 &&
             p.destination.stride==uint64_t(p.destination.width)*4 &&
             previous->size()==uint64_t(p.destination.stride)*p.destination.height;
         if(!overwrites_all) {
             id<MTLBlitCommandEncoder> copy=[command blitCommandEncoder];
-            if(!copy){[output release];return {};}
+            if(!copy){shared_buffer_pool().recycle(output);return {};}
             [copy copyFromBuffer:dst->buffer sourceOffset:0 toBuffer:output destinationOffset:0 size:previous->size()];
             [copy endEncoding];
         }
@@ -1589,7 +1763,79 @@ std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_blur(
             if([command status]==MTLCommandBufferStatusCompleted)
                 result=std::make_shared<MetalPixelStorage>(impl_->device,impl_->queue,output);
         }
-        [output release];return result;
+        if(result)[output release];
+        else shared_buffer_pool().recycle(output);
+        return result;
+    }
+}
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_background_mask(
+        const BackgroundMaskPixels& p,std::shared_ptr<GpuPixelStorage> destination) {
+    if(!available() || !impl_->mask_pipeline)return {};
+    const auto dst=metal_storage(destination);
+    const auto src=metal_storage(p.source_storage);
+    const auto mask=metal_storage(p.mask_storage);
+    const auto valid=[](const GlyphBitmapView& v,size_t bytes,uint32_t bpp,uint32_t fmt) {
+        return v.pixels.empty() && v.format==fmt && v.bytes_per_pixel==bpp &&
+            v.width && v.height && bytes<=UINT32_MAX && v.stride>=uint64_t(v.width)*bpp &&
+            uint64_t(v.byte_offset)+uint64_t(v.height-1)*v.stride+uint64_t(v.width)*bpp<=bytes;
+    };
+    if(!dst || !src || !mask || dst->device!=impl_->device || src->device!=impl_->device ||
+        mask->device!=impl_->device ||
+        !valid(p.destination,dst->size(),4,1) || !valid(p.source,src->size(),4,1) ||
+        !valid(p.mask,mask->size(),1,3) ||
+        p.left>=p.right || p.top>=p.bottom ||
+        p.right>p.destination.width || p.bottom>p.destination.height ||
+        uint64_t(p.source_left)+p.right-p.left>p.source.width ||
+        uint64_t(p.source_top)+p.bottom-p.top>p.source.height ||
+        uint64_t(p.mask_left)+p.right-p.left>p.mask.width ||
+        uint64_t(p.mask_top)+p.bottom-p.top>p.mask.height ||
+        (p.shift!=7 && p.shift!=12))return {};
+    for(const int32_t f:p.factors)if(f<-1 || f>32767)return {};
+    @autoreleasepool {
+        id<MTLBuffer> output=shared_buffer_pool().acquire(impl_->device,dst->size());
+        if(!output)return {};
+        id<MTLCommandBuffer> command=[impl_->queue commandBuffer];
+        if(!command){shared_buffer_pool().recycle(output);return {};}
+        const uint32_t w=p.right-p.left,h=p.bottom-p.top;
+        const bool out_of_place=impl_->mask_out_pipeline!=nil &&
+            p.left==0 && p.top==0 && w==p.destination.width && h==p.destination.height &&
+            p.destination.byte_offset==0 && p.destination.stride==uint64_t(w)*4 &&
+            dst->size()==uint64_t(p.destination.stride)*h;
+        if(!out_of_place) {
+            id<MTLBlitCommandEncoder> copy=[command blitCommandEncoder];
+            if(!copy){shared_buffer_pool().recycle(output);return {};}
+            [copy copyFromBuffer:dst->buffer sourceOffset:0 toBuffer:output destinationOffset:0 size:dst->size()];
+            [copy endEncoding];
+        }
+        id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
+        if(!encoder){shared_buffer_pool().recycle(output);return {};}
+        const uint32_t args[]={p.destination.stride,p.source.stride,p.mask.stride,
+            p.destination.byte_offset,p.source.byte_offset,p.mask.byte_offset,
+            p.left,p.top,w,h,p.source_left,p.source_top,p.mask_left,p.mask_top,p.shift};
+        if(out_of_place) {
+            [encoder setComputePipelineState:impl_->mask_out_pipeline];
+            [encoder setBuffer:output offset:0 atIndex:0];
+            [encoder setBuffer:dst->buffer offset:0 atIndex:1];
+            [encoder setBuffer:src->buffer offset:0 atIndex:2];
+            [encoder setBuffer:mask->buffer offset:0 atIndex:3];
+            [encoder setBytes:args length:sizeof(args) atIndex:4];
+            [encoder setBytes:p.factors.data() length:sizeof(p.factors) atIndex:5];
+        } else {
+            [encoder setComputePipelineState:impl_->mask_pipeline];
+            [encoder setBuffer:output offset:0 atIndex:0];
+            [encoder setBuffer:src->buffer offset:0 atIndex:1];
+            [encoder setBuffer:mask->buffer offset:0 atIndex:2];
+            [encoder setBytes:args length:sizeof(args) atIndex:3];
+            [encoder setBytes:p.factors.data() length:sizeof(p.factors) atIndex:4];
+        }
+        [encoder dispatchThreads:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+        [encoder endEncoding];[command commit];[command waitUntilCompleted];
+        std::shared_ptr<GpuPixelStorage> result;
+        if([command status]==MTLCommandBufferStatusCompleted)
+            result=std::make_shared<MetalPixelStorage>(impl_->device,impl_->queue,output);
+        if(result)[output release];
+        else shared_buffer_pool().recycle(output);
+        return result;
     }
 }
 }

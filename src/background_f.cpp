@@ -170,13 +170,25 @@ bool VM::compose_background_f_at(uint32_t destination, const DisplayBitmapDraw& 
                         out.pixels[offset+2]=color;out.pixels[offset+3]=0;
                     }
         }
+        const int32_t sx=static_cast<int32_t>(0U-c.field1-static_cast<uint32_t>(callback.destination_left));
+        const int32_t sy=static_cast<int32_t>(0U-c.field2-static_cast<uint32_t>(callback.destination_top));
+        if (!retain_cpu_pixel_copies() && out.pixels.offload() && primary.pixels.offload() && plane.pixels.offload()) {
+            if (auto result=compose_resident_original_background_mask(
+                    {{},0,out.stride,out.width,out.height,out.format,out.bytes_per_pixel},
+                    {{},0,primary.stride,primary.width,primary.height,primary.format,primary.bytes_per_pixel},
+                    {{},0,plane.stride,plane.width,plane.height,plane.format,plane.bytes_per_pixel},
+                    out.pixels.gpu_storage(),primary.pixels.gpu_storage(),plane.pixels.gpu_storage(),
+                    sx,sy,callback.destination_left,callback.destination_top,c.field8,parameter)) {
+                out.pixels.replace_gpu_storage(std::move(result));
+                refresh_bgra_mirror(out);
+                return true;
+            }
+        }
         const bool composed=compose_original_background_mask(
             {out.pixels,0,out.stride,out.width,out.height,out.format,out.bytes_per_pixel},
             {primary.pixels,0,primary.stride,primary.width,primary.height,primary.format,primary.bytes_per_pixel},
             {plane.pixels,0,plane.stride,plane.width,plane.height,plane.format,plane.bytes_per_pixel},
-            static_cast<int32_t>(0U-c.field1-static_cast<uint32_t>(callback.destination_left)),
-            static_cast<int32_t>(0U-c.field2-static_cast<uint32_t>(callback.destination_top)),
-            callback.destination_left,callback.destination_top,c.field8,parameter);
+            sx,sy,callback.destination_left,callback.destination_top,c.field8,parameter);
         if (composed) refresh_bgra_mirror(out);
         return composed || fail("BackF mask kernel rejected its pixel views or parameter");
     }
