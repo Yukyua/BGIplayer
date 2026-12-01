@@ -10934,11 +10934,14 @@ public:
         FilterState& filter = filter_states_[object];
         filter.field_148 = 0;
         filter.field_14c = field_14c;
-        filter.query_field = query_field;
-        object_raw_fields_[{object,0x1CU}] = query_field;
-        refresh_filter_display_geometry(object);
+        if (query_field < 0x10000U) {
+            object_raw_fields_[{object,0x1CU}] = query_field;
+        }
+        filter.query_field = object_raw_field(object, 0x1CU);
         filter.active = false;
         set_raw_field_recursive(object, 0xB4U, effect);
+        refresh_filter_display_geometry(object);
+        reinsert_display_object(object);
         display_dirty_ = true;
         return 0;
     }
@@ -10954,12 +10957,15 @@ public:
         FilterState& filter = filter_states_[object];
         filter.field_148 = field_148;
         filter.field_14c = field_14c;
-        filter.query_field = query_field;
-        object_raw_fields_[{object,0x1CU}] = query_field;
-        refresh_filter_display_geometry(object);
+        if (query_field < 0x10000U) {
+            object_raw_fields_[{object,0x1CU}] = query_field;
+        }
+        filter.query_field = object_raw_field(object, 0x1CU);
         filter.active = false;
         set_raw_field_recursive(object, 0xB4U, effect);
         if (bitmap == 0xFFFFFFFFU) {
+            refresh_filter_display_geometry(object);
+            reinsert_display_object(object);
             display_dirty_ = true;
             return 0;
         }
@@ -10979,6 +10985,8 @@ public:
         filter.field_154 = field_154;
         filter.bitmap_token = graphics_bitmap_token(bitmap);
         filter.active = true;
+        refresh_filter_display_geometry(object);
+        reinsert_display_object(object);
         display_dirty_ = true;
         return 0;
     }

@@ -78,6 +78,7 @@ std::optional<VM::FactoryObject> VM::create_factory_object(
         object_raw_fields_[{handle,0xBCU}] = 0x100U;
         filter_states_[handle] = FilterState{};
         refresh_filter_display_geometry(handle);
+        reinsert_display_object(handle);
     }
 
     if (kind == FactoryObjectKind::Grp1Primary) {
