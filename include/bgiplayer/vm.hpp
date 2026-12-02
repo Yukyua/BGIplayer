@@ -17525,50 +17525,53 @@ public:
                         src->second.format,src->second.bytes_per_pixel},{},ExactPixelOperation::RawCopy},
                     output.pixels,&src->second.pixels,nullptr,true);
         }
-        for (uint32_t target_y = 0; target_y < output.height;
-             ++target_y) {
-            const int64_t source_y =
-                static_cast<int64_t>(y) + target_y;
-            if (source_y < 0 ||
-                source_y >= static_cast<int64_t>(
-                                  src->second.height)) {
-                continue;
-            }
-            for (uint32_t target_x = 0; target_x < output.width;
-                 ++target_x) {
-                const int64_t source_x =
-                    static_cast<int64_t>(x) + target_x;
-                if (source_x < 0 ||
-                    source_x >= static_cast<int64_t>(
-                                      src->second.width)) {
+        const bool covers_all = left == x && top == y &&
+            right == static_cast<int64_t>(x) + output.width &&
+            bottom == static_cast<int64_t>(y) + output.height;
+        if (raw_gpu && covers_all && output.bytes_per_pixel == 4U &&
+                (output.format == 1U || output.format == 2U)) {
+            refresh_bgra_mirror(output);
+        } else {
+            const uint8_t* const src_pixels =
+                raw_gpu ? nullptr : std::as_const(src->second.pixels).data();
+            uint8_t* const dst_pixels = output.pixels.data();
+            uint8_t* const dst_rgba =
+                output.bytes_per_pixel == 4U ? output.rgba.data() : nullptr;
+            for (uint32_t target_y = 0; target_y < output.height;
+                 ++target_y) {
+                const int64_t source_y =
+                    static_cast<int64_t>(y) + target_y;
+                if (source_y < 0 ||
+                    source_y >= static_cast<int64_t>(
+                                      src->second.height)) {
                     continue;
                 }
-                const std::size_t source_offset =
-                    static_cast<std::size_t>(source_y) *
-                        src->second.stride +
-                    static_cast<std::size_t>(source_x) *
-                        bytes_per_pixel;
-                const std::size_t destination_offset =
-                    static_cast<std::size_t>(target_y) *
-                        output.stride +
-                    static_cast<std::size_t>(target_x) *
-                        output.bytes_per_pixel;
-                if(!raw_gpu) for (uint32_t byte = 0; byte < bytes_per_pixel;
-                     ++byte) {
-                    output.pixels[destination_offset + byte] =
-                        src->second.pixels[source_offset + byte];
+                const int64_t row_left = std::max<int64_t>(0, x);
+                const int64_t row_right = std::min<int64_t>(
+                    src->second.width, static_cast<int64_t>(x) + output.width);
+                if (row_left >= row_right) continue;
+                const uint32_t tx_begin = static_cast<uint32_t>(row_left - x);
+                const uint32_t tx_count = static_cast<uint32_t>(row_right - row_left);
+                const std::size_t dst_row =
+                    static_cast<std::size_t>(target_y) * output.stride +
+                    static_cast<std::size_t>(tx_begin) * output.bytes_per_pixel;
+                if (!raw_gpu) {
+                    const std::size_t src_row =
+                        static_cast<std::size_t>(source_y) * src->second.stride +
+                        static_cast<std::size_t>(row_left) * bytes_per_pixel;
+                    std::copy_n(src_pixels + src_row,
+                                static_cast<std::size_t>(tx_count) * bytes_per_pixel,
+                                dst_pixels + dst_row);
                 }
-                if (output.bytes_per_pixel == 4U) {
-                    output.rgba[destination_offset] =
-                        output.pixels[destination_offset + 2U];
-                    output.rgba[destination_offset + 1U] =
-                        output.pixels[destination_offset + 1U];
-                    output.rgba[destination_offset + 2U] =
-                        output.pixels[destination_offset];
-                    output.rgba[destination_offset + 3U] =
-                        output.format == 1U
-                            ? 0xFFU
-                            : output.pixels[destination_offset + 3U];
+                if (dst_rgba != nullptr) {
+                    for (uint32_t i = 0; i < tx_count; ++i) {
+                        const std::size_t off = dst_row + static_cast<std::size_t>(i) * 4U;
+                        dst_rgba[off] = dst_pixels[off + 2U];
+                        dst_rgba[off + 1U] = dst_pixels[off + 1U];
+                        dst_rgba[off + 2U] = dst_pixels[off];
+                        dst_rgba[off + 3U] =
+                            output.format == 1U ? 0xFFU : dst_pixels[off + 3U];
+                    }
                 }
             }
         }

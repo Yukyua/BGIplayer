@@ -227,6 +227,20 @@ bool VM::compose_main_background_at(uint32_t destination,
                 ? evaluate_pe64_background_affine(*transform, destination_x, destination_y)
                 : evaluate_background_affine(*transform, destination_x, destination_y);
             if (!affine) return fail("background affine coefficients could not be evaluated");
+            if (fast_rendering_enabled() && !retain_cpu_pixel_copies() &&
+                    output.stride % 4U == 0 && input->second.stride % 4U == 0 &&
+                    output.pixels.offload() && input->second.pixels.offload()) {
+                AffinePixels req{{}, output.width, output.height, output.stride,
+                    {}, input->second.width, input->second.height, input->second.stride,
+                    {affine->start_x, affine->start_y, affine->column_x, affine->column_y,
+                     affine->row_x, affine->row_y},
+                    0, layer.field_1A4 != 0, false, input->second.pixels.gpu_storage()};
+                if (auto result = compose_host_resident_affine(req, output.pixels.gpu_storage())) {
+                    output.pixels.replace_gpu_storage(std::move(result));
+                    refresh_bgra_mirror(output);
+                    return true;
+                }
+            }
             const auto sampler = layer.field_1A4 == 0
                 ? sample_background_transform_nearest : sample_background_transform;
             if (!sampler(output.pixels.data(), output.stride, output.width, output.height,

@@ -123,13 +123,172 @@ void VM::collect_retired_resource_records() {
     std::set<uint32_t> owned;
     for (const auto& [thread, records] : resource_orders_by_thread_)
         owned.insert(records.begin(), records.end());
-    std::vector<uint32_t> retired;
+    struct Candidate {
+        uint32_t id;
+        uint32_t length;
+        bool referenced = false;
+    };
+    std::vector<Candidate> candidates;
+    std::vector<uint32_t> no_segment;
     for (const auto& [key, data] : resource_cache_) {
+        (void)data;
         const uint32_t id = resource_key_address(key);
-        if (!owned.contains(id))
-            retired.push_back(id);
+        if (owned.contains(id)) continue;
+        const auto seg = resource_segments_.find(id);
+        if (seg == resource_segments_.end()) {
+            no_segment.push_back(id);
+        } else {
+            candidates.push_back({id, seg->second.code_size, false});
+        }
     }
-    for (uint32_t id : retired) retire_resource_record(id);
+    const auto erase_record = [&](uint32_t id) {
+        resource_segments_.erase(id);
+        const std::string prefix = std::to_string(id) + ':';
+        for (auto it = resource_cache_.begin(); it != resource_cache_.end();) {
+            if (it->first.starts_with(prefix)) it = resource_cache_.erase(it);
+            else ++it;
+        }
+    };
+    for (uint32_t id : no_segment) {
+        if (!resource_record_is_referenced(id)) erase_record(id);
+    }
+    if (candidates.empty()) {
+        resource_retirement_pending_ = false;
+        return;
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate& a, const Candidate& b) { return a.id < b.id; });
+    size_t unreferenced = candidates.size();
+    const auto mark_id = [&](uint32_t id) {
+        for (auto& c : candidates) {
+            if (!c.referenced && c.id == id) {
+                c.referenced = true;
+                --unreferenced;
+            }
+        }
+    };
+    const auto scan_thread_frames = [&](const Thread& thread, bool active, uint32_t base) {
+        if (active) mark_id(base);
+        for (const CallFrame& frame : thread.frame_stack) {
+            if (frame.has_code_resource) mark_id(frame.code_resource_base);
+        }
+    };
+    scan_thread_frames(root_container_thread_, false, 0);
+    scan_thread_frames(thread_, has_active_code_resource_, active_code_resource_base_);
+    for (const auto& [handle, state] : program_threads_) {
+        (void)handle;
+        scan_thread_frames(state.thread, state.has_code_resource, state.code_resource_base);
+    }
+    uint32_t min_addr = UINT32_MAX;
+    uint32_t max_addr = 0;
+    const auto recompute_bounds = [&]() {
+        min_addr = UINT32_MAX;
+        max_addr = 0;
+        for (const auto& c : candidates) {
+            if (c.referenced || c.length == 0) continue;
+            if (c.id < min_addr) min_addr = c.id;
+            const uint64_t end = uint64_t(c.id) + c.length;
+            const uint32_t clamped = end > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(end);
+            if (clamped > max_addr) max_addr = clamped;
+        }
+    };
+    recompute_bounds();
+    const auto check_value = [&](uint32_t value) {
+        if ((value >> 26U) == 1U) value &= 0x03FFFFFFU;
+        else if (value >= Memory::kCodeTag) return;
+        if (value < min_addr || value >= max_addr) return;
+        for (auto& c : candidates) {
+            if (!c.referenced && value >= c.id && value - c.id < c.length) {
+                c.referenced = true;
+                --unreferenced;
+                if (unreferenced == 0) return;
+            }
+        }
+    };
+    const auto scan_thread_values = [&](const Thread& thread) {
+        for (uint32_t value : thread.stack.values()) {
+            check_value(value);
+            if (unreferenced == 0) return;
+        }
+        for (uint32_t value : thread.command_queue) {
+            check_value(value);
+            if (unreferenced == 0) return;
+        }
+        for (const auto& triple : thread.triple_command_queue) {
+            for (uint32_t value : triple) {
+                check_value(value);
+                if (unreferenced == 0) return;
+            }
+        }
+    };
+    if (unreferenced > 0 && min_addr < max_addr) {
+        scan_thread_values(thread_);
+        if (unreferenced > 0) scan_thread_values(root_container_thread_);
+        for (const auto& [handle, state] : program_threads_) {
+            (void)handle;
+            if (unreferenced == 0) break;
+            scan_thread_values(state.thread);
+        }
+    }
+    const auto scan_bytes = [&](std::span<const uint8_t> bytes) {
+        if (unreferenced == 0 || min_addr >= max_addr || bytes.size() < 4U) return;
+        const uint8_t* const data = bytes.data();
+        const std::size_t size = bytes.size();
+        for (std::size_t at = 0; at + 4U <= size;) {
+            if (min_addr > 0U && at + 8U <= size) {
+                uint64_t word;
+                std::memcpy(&word, data + at, 8);
+                if (word == 0U) {
+                    at += 5U;
+                    continue;
+                }
+            }
+            uint32_t value;
+            if constexpr (std::endian::native == std::endian::little)
+                std::memcpy(&value, data + at, 4);
+            else value = uint32_t(data[at]) | (uint32_t(data[at+1]) << 8U) |
+                         (uint32_t(data[at+2]) << 16U) | (uint32_t(data[at+3]) << 24U);
+            check_value(value);
+            if (unreferenced == 0) return;
+            ++at;
+        }
+    };
+    if (unreferenced > 0 && min_addr < max_addr) {
+        recompute_bounds();
+        scan_bytes(std::span<const uint8_t>(memory_.frame_).first(
+            std::min(memory_.global_frame_written_size_, memory_.frame_.size())));
+    }
+    const auto scan_live_frame = [&](const std::vector<uint8_t>& frame, const Thread& thread) {
+        if (unreferenced == 0 || min_addr >= max_addr) return;
+        const std::size_t first = std::min<std::size_t>(thread.data_base, frame.size());
+        const std::size_t last = std::min<std::size_t>(thread.base, frame.size());
+        if (last > first) scan_bytes(std::span<const uint8_t>(frame).subspan(first, last - first));
+    };
+    if (unreferenced > 0 && min_addr < max_addr) {
+        scan_live_frame(memory_.local_frame_, thread_);
+        for (const auto& [handle, state] : program_threads_) {
+            (void)handle;
+            if (unreferenced == 0) break;
+            const auto* backing = &state.frame;
+            uint32_t owner = state.allocation_owner_id;
+            for (std::size_t depth = 0; owner != 0 && depth <= program_threads_.size(); ++depth) {
+                if (owner == thread_.id) { backing = &memory_.local_frame_; break; }
+                const auto found = program_threads_.find(owner);
+                if (found == program_threads_.end()) break;
+                backing = &found->second.frame;
+                owner = found->second.allocation_owner_id;
+            }
+            scan_live_frame(*backing, state.thread);
+        }
+        for (const auto& [handle, bytes] : memory_.heap_allocations_) {
+            (void)handle;
+            if (unreferenced == 0) break;
+            scan_bytes(bytes);
+        }
+    }
+    for (const auto& c : candidates) {
+        if (!c.referenced) erase_record(c.id);
+    }
     resource_retirement_pending_ = false;
 }
 
