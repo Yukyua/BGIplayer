@@ -4226,11 +4226,19 @@ public:
         if (sprite == sprites_.end()) {
             return 0xFFU;
         }
-        if (graphics_surfaces_.count(bitmap) == 0) {
+        const auto surface = graphics_surfaces_.find(bitmap);
+        if (surface == graphics_surfaces_.end()) {
             return 1;
         }
         sprite->second.bitmap = bitmap;
         object_raw_fields_[{handle, 0x160U}] = bitmap;
+        object_raw_fields_[{handle, 0x150U}] = surface->second.allocation_token;
+        object_raw_fields_[{handle, 0x168U}] = surface->second.allocation_token;
+        const uint32_t raw_mode = object_raw_field(handle, 0x144U);
+        if (raw_mode == 5U || raw_mode == 6U) {
+            object_raw_fields_[{handle, 0x164U}] = 0xFFFFFFFFU;
+            object_raw_fields_[{handle, 0x16CU}] = 0U;
+        }
         refresh_sprite_display_geometry(handle);
         display_dirty_ = true;
         return 0;
