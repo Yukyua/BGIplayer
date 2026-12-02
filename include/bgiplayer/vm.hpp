@@ -16173,10 +16173,157 @@ public:
         if (subopcode == 0x1DU && operands[2] > 5U) {
             return 6;
         }
-        if (subopcode == 0x1EU &&
-            target->second.format !=
-                graphics_surfaces_.at(operands[1]).format) {
-            return 3;
+        if (subopcode == 0x1EU) {
+            if (operands.size() < 4U) {
+                return 3;
+            }
+            const auto source = graphics_surfaces_.find(operands[1]);
+            if (source == graphics_surfaces_.end()) {
+                return 2;
+            }
+            // PE64 1400362C0 (Grp1:0x1E): clip dst=[0..dst_w-1,0..dst_h-1]
+            // against src translated by (-x, -y). Empty intersection returns 0
+            // before checking source format; non-empty requires source format
+            // 2 (BGRA32) or 3 (grayscale 8-bit), otherwise status 3.
+            const int64_t offset_x = static_cast<int32_t>(operands[2]);
+            const int64_t offset_y = static_cast<int32_t>(operands[3]);
+            const int64_t inter_left = std::max<int64_t>(0, -offset_x);
+            const int64_t inter_top = std::max<int64_t>(0, -offset_y);
+            const int64_t inter_right = std::min<int64_t>(
+                static_cast<int64_t>(target->second.width) - 1,
+                static_cast<int64_t>(source->second.width) - 1 - offset_x);
+            const int64_t inter_bottom = std::min<int64_t>(
+                static_cast<int64_t>(target->second.height) - 1,
+                static_cast<int64_t>(source->second.height) - 1 - offset_y);
+            if (inter_left <= inter_right && inter_top <= inter_bottom) {
+                const uint32_t src_format = source->second.format;
+                if (src_format != 2U && src_format != 3U) {
+                    return 3;
+                }
+                const uint32_t dst_format = target->second.format;
+                const bool apply_bgra_by_bgra =
+                    src_format == 2U && dst_format == 2U;
+                const bool apply_bgra_by_gray =
+                    src_format == 3U && dst_format == 2U;
+                const bool apply_gray_by_gray =
+                    src_format == 3U && dst_format == 3U;
+                if ((apply_bgra_by_bgra || apply_bgra_by_gray ||
+                     apply_gray_by_gray) &&
+                    materialize_graphics_pixels(target->second) &&
+                    materialize_graphics_pixels(source->second)) {
+                    const int64_t copy_w = inter_right - inter_left + 1;
+                    const int64_t copy_h = inter_bottom - inter_top + 1;
+                    const int64_t src_left = inter_left + offset_x;
+                    const int64_t src_top = inter_top + offset_y;
+                    const std::size_t dst_stride = target->second.stride;
+                    const std::size_t src_stride = source->second.stride;
+                    const std::size_t dst_bpp = target->second.bytes_per_pixel;
+                    const std::size_t src_bpp = source->second.bytes_per_pixel;
+                    const std::size_t dst_last =
+                        static_cast<std::size_t>(inter_bottom) * dst_stride +
+                        static_cast<std::size_t>(inter_right + 1) * dst_bpp;
+                    const std::size_t src_last =
+                        static_cast<std::size_t>(src_top + copy_h - 1) *
+                            src_stride +
+                        static_cast<std::size_t>(src_left + copy_w) * src_bpp;
+                    if (dst_bpp != 0 && src_bpp != 0 &&
+                        dst_last <= target->second.pixels.size() &&
+                        src_last <= source->second.pixels.size()) {
+                        uint8_t* dst_data = target->second.pixels.data();
+                        const uint8_t* src_data =
+                            operands[0] == operands[1]
+                                ? dst_data
+                                : static_cast<const PixelBuffer&>(
+                                      source->second.pixels)
+                                      .data();
+                        if (apply_bgra_by_bgra) {
+                            // 14004ECA0 -> 14004CBE0 (factor = 0x100)
+                            for (int64_t row = 0; row < copy_h; ++row) {
+                                uint8_t* dst_row =
+                                    dst_data +
+                                    static_cast<std::size_t>(inter_top + row) *
+                                        dst_stride +
+                                    static_cast<std::size_t>(inter_left) * 4U;
+                                const uint8_t* src_row =
+                                    src_data +
+                                    static_cast<std::size_t>(src_top + row) *
+                                        src_stride +
+                                    static_cast<std::size_t>(src_left) * 4U;
+                                for (int64_t col = 0; col < copy_w; ++col) {
+                                    const uint32_t dst_a =
+                                        dst_row[static_cast<std::size_t>(col) *
+                                                    4U +
+                                                3U];
+                                    const uint32_t src_a =
+                                        src_row[static_cast<std::size_t>(col) *
+                                                    4U +
+                                                3U];
+                                    dst_row[static_cast<std::size_t>(col) *
+                                                4U +
+                                            3U] =
+                                        static_cast<uint8_t>(
+                                            (dst_a * src_a) >> 8U);
+                                }
+                            }
+                        } else if (apply_bgra_by_gray) {
+                            // 14004ED40 -> 14004D620
+                            for (int64_t row = 0; row < copy_h; ++row) {
+                                uint8_t* dst_row =
+                                    dst_data +
+                                    static_cast<std::size_t>(inter_top + row) *
+                                        dst_stride +
+                                    static_cast<std::size_t>(inter_left) * 4U;
+                                const uint8_t* src_row =
+                                    src_data +
+                                    static_cast<std::size_t>(src_top + row) *
+                                        src_stride +
+                                    static_cast<std::size_t>(src_left);
+                                for (int64_t col = 0; col < copy_w; ++col) {
+                                    const uint32_t dst_a =
+                                        dst_row[static_cast<std::size_t>(col) *
+                                                    4U +
+                                                3U];
+                                    const uint32_t src_g =
+                                        src_row[static_cast<std::size_t>(col)];
+                                    dst_row[static_cast<std::size_t>(col) *
+                                                4U +
+                                            3U] =
+                                        static_cast<uint8_t>(
+                                            (dst_a * src_g) >> 8U);
+                                }
+                            }
+                        } else {
+                            // 14004ED40 -> 14004D950 (right-to-left loop)
+                            for (int64_t row = 0; row < copy_h; ++row) {
+                                uint8_t* dst_row =
+                                    dst_data +
+                                    static_cast<std::size_t>(inter_top + row) *
+                                        dst_stride +
+                                    static_cast<std::size_t>(inter_left);
+                                const uint8_t* src_row =
+                                    src_data +
+                                    static_cast<std::size_t>(src_top + row) *
+                                        src_stride +
+                                    static_cast<std::size_t>(src_left);
+                                for (int64_t col = copy_w - 1; col >= 0;
+                                     --col) {
+                                    const uint32_t dst_g =
+                                        dst_row[static_cast<std::size_t>(col)];
+                                    const uint32_t src_g =
+                                        src_row[static_cast<std::size_t>(col)];
+                                    dst_row[static_cast<std::size_t>(col)] =
+                                        (dst_g == 0U || src_g == 0U)
+                                            ? uint8_t{0}
+                                            : static_cast<uint8_t>(
+                                                  (dst_g * (src_g + 1U)) >>
+                                                  8U);
+                                }
+                            }
+                        }
+                        target->second.rgba.clear();
+                    }
+                }
+            }
         }
         image_effect_operations_.push_back({
             subopcode,
