@@ -107,6 +107,8 @@ bool VM::accelerate_bitmap_transfer(uint32_t destination,uint32_t source,int32_t
 }
 void VM::offload_bitmap_cpu_pixels() {
     if(retain_cpu_pixel_copies())return;
+    const uint64_t epoch=PixelBuffer::cpu_dirty_epoch();
+    if(last_bitmap_offload_epoch_==epoch)return;
     bool complete=true;
     std::vector<PixelBuffer*> pending;
     std::vector<std::span<const uint8_t>> uploads;
@@ -136,6 +138,7 @@ void VM::offload_bitmap_cpu_pixels() {
             std::cout<<" buffer="<<record.id<<':'<<record.field<<':'<<record.bytes;
         std::cout<<'\n';
     }
+    if(complete && last_bitmap_offload_epoch_<epoch)last_bitmap_offload_epoch_=epoch;
     static bool warned=false;
     if(!complete && !warned) {
         warned=true;

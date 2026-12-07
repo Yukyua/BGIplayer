@@ -52,10 +52,12 @@ struct MetalState {
     id<MTLDevice> device=nil;
     id<MTLCommandQueue> queue=nil;
     id<MTLComputePipelineState> pipeline=nil;
+    id<MTLBuffer> dummy_buffer=nil;
     MetalState() {
         @autoreleasepool {
             device=MTLCreateSystemDefaultDevice();if(!device)return;
             queue=[device newCommandQueue];if(!queue)return;
+            dummy_buffer=[device newBufferWithLength:4 options:MTLResourceStorageModeShared];
             std::string shader=R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -77,7 +79,7 @@ uint x=t.x,y=t.y;
             [function release];[library release];
         }
     }
-    ~MetalState(){[pipeline release];[queue release];[device release];}
+    ~MetalState(){[dummy_buffer release];[pipeline release];[queue release];[device release];}
 };
 MetalState& state(){static thread_local MetalState s;return s;}
 class ExactMetalStorage final:public GpuPixelStorage {
@@ -111,7 +113,7 @@ id<MTLBuffer> input(MetalState& s,const GlyphBitmapView& v,const std::shared_ptr
         }
         return nil;
     }
-    if(v.pixels.empty())return [s.device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+    if(v.pixels.empty())return s.dummy_buffer?[s.dummy_buffer retain]:[s.device newBufferWithLength:4 options:MTLResourceStorageModeShared];
     return [s.device newBufferWithBytes:v.pixels.data() length:v.pixels.size() options:MTLResourceStorageModeShared];
 }
 std::shared_ptr<GpuPixelStorage> run(const ExactPixelPixels& p) {

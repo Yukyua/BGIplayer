@@ -2572,6 +2572,12 @@ int run(const Options& options) {
     synchronize_keyboard();
     const bool trace_frame_budget=debug_trace(DebugTrace::GpuFrames);
     uint64_t budget_frame=0;
+    std::string last_window_title;
+    bool window_title_set = false;
+    SDL_RendererInfo initial_present_device{};
+    const bool renderer_has_vsync =
+        SDL_GetRendererInfo(renderer.get(), &initial_present_device) == 0 &&
+        (initial_present_device.flags & SDL_RENDERER_PRESENTVSYNC) != 0;
     while (running) {
         const auto budget_start=trace_frame_budget?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
         text_edit_bridge->synchronize();
@@ -2985,7 +2991,11 @@ int run(const Options& options) {
             throw Error(message.str());
         }
         const auto budget_render_start=trace_frame_budget?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-        SDL_SetWindowTitle(window.get(), vm.window_title().c_str());
+        if (!window_title_set || vm.window_title() != last_window_title) {
+            last_window_title = vm.window_title();
+            SDL_SetWindowTitle(window.get(), last_window_title.c_str());
+            window_title_set = true;
+        }
         vm.advance_screen_shake(monotonic_ms());
         update_movie(static_cast<uint64_t>(SDL_GetTicks()));
         update_movie_slots(static_cast<uint64_t>(SDL_GetTicks()));
@@ -3001,9 +3011,7 @@ int run(const Options& options) {
                 static_cast<uint32_t>(options.runtime_seconds * 1000.0)) {
             running = false;
         }
-        SDL_RendererInfo present_device{};
-        if (SDL_GetRendererInfo(renderer.get(), &present_device) != 0 ||
-            (present_device.flags & SDL_RENDERER_PRESENTVSYNC) == 0)
+        if (!renderer_has_vsync)
             SDL_Delay(8);
         if(trace_frame_budget) {
             const auto end=std::chrono::steady_clock::now();

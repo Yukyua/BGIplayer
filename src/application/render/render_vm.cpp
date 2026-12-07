@@ -91,36 +91,63 @@ void render_vm(SDL_Renderer* renderer, VM& vm,
                                       : std::chrono::steady_clock::time_point{};
     const auto cost_before = trace_cost ? host_pixel_kernel_statistics()
                                        : HostPixelKernelStatistics{};
+    int primary_width = 0, primary_height = 0;
     if (logical_primary) {
-        int width = 0, height = 0;
-        SDL_RenderGetLogicalSize(renderer, &width, &height);
-        if (width <= 0 || height <= 0) {
+        SDL_RenderGetLogicalSize(renderer, &primary_width, &primary_height);
+        if (primary_width <= 0 || primary_height <= 0) {
             const auto dimensions = vm.current_mode_dimensions();
-            width = static_cast<int>(dimensions.first);
-            height = static_cast<int>(dimensions.second);
+            primary_width = static_cast<int>(dimensions.first);
+            primary_height = static_cast<int>(dimensions.second);
         }
-        if (!logical_primary->begin(renderer, width, height, vm.upscale_mode()))
-            throw Error(std::string("cannot select logical primary surface: ") + SDL_GetError());
     }
     bool rendered = false;
     const auto [canvas_width,canvas_height] = vm.current_mode_dimensions();
     const bool frame_changed = vm.display_dirty() || !vm.has_display_frame(canvas_width,canvas_height);
+    const bool text_overlay = text_edit != nullptr && text_edit->has_overlay();
+    const bool reuse_logical_primary =
+        logical_primary != nullptr && cache_enabled && !verify_cache &&
+        !keep_cpu_pixels && !debug_trace(DebugTrace::Display) &&
+        movie == nullptr && !text_overlay && !frame_changed &&
+        frame_cache.matches(renderer, static_cast<int>(canvas_width), static_cast<int>(canvas_height)) &&
+        logical_primary->can_reuse_frame(
+            renderer, primary_width, primary_height, frame_cache.generation(),
+            vm.screen_shake_offset_x(), vm.screen_shake_offset_y(), vm.upscale_mode()) &&
+        prepare_vm_display_frame_with_movie(vm, movie);
     std::optional<DisplayFrameTextureCache::CaptureKey> capture_key;
-    if (prepare_vm_display_frame_with_movie(vm, movie)) {
-        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-        SDL_RenderClear(renderer);
-        if (!render_display_frame(renderer, vm, frame_cache, frame_changed || !cache_enabled)) {
-            frame_cache.invalidate();
-            throw Error(std::string("cannot present display frame: ") + SDL_GetError());
-        }
-        capture_key = frame_cache.capture_key(vm.screen_shake_offset_x(), vm.screen_shake_offset_y());
-        vm.clear_display_dirty();
+    if (reuse_logical_primary) {
         rendered = true;
-    }
-    if (!rendered) {
-        frame_cache.invalidate();
-        vm.invalidate_display_frame_gpu_cache();
-        render_vm_content(renderer, vm, movie, movie_texture);
+    } else {
+        if (logical_primary) {
+            if (!logical_primary->begin(renderer, primary_width, primary_height, vm.upscale_mode()))
+                throw Error(std::string("cannot select logical primary surface: ") + SDL_GetError());
+        }
+        if (prepare_vm_display_frame_with_movie(vm, movie)) {
+            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+            SDL_RenderClear(renderer);
+            if (!render_display_frame(renderer, vm, frame_cache, frame_changed || !cache_enabled)) {
+                frame_cache.invalidate();
+                if (logical_primary) logical_primary->invalidate_frame();
+                throw Error(std::string("cannot present display frame: ") + SDL_GetError());
+            }
+            capture_key = frame_cache.capture_key(vm.screen_shake_offset_x(), vm.screen_shake_offset_y());
+            vm.clear_display_dirty();
+            if (logical_primary) {
+                if (!text_overlay) {
+                    logical_primary->mark_frame(
+                        frame_cache.generation(), vm.screen_shake_offset_x(),
+                        vm.screen_shake_offset_y(), vm.upscale_mode());
+                } else {
+                    logical_primary->invalidate_frame();
+                }
+            }
+            rendered = true;
+        }
+        if (!rendered) {
+            frame_cache.invalidate();
+            if (logical_primary) logical_primary->invalidate_frame();
+            vm.invalidate_display_frame_gpu_cache();
+            render_vm_content(renderer, vm, movie, movie_texture);
+        }
     }
     const auto compose_end=trace_cost?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     // Grp0:04 locks the existing primary surface. Capture the pixels this

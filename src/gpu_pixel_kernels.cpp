@@ -20,6 +20,10 @@ bool GpuPixelKernels::background_decode_available() const {return false;}
 std::shared_ptr<GpuPixelStorage> GpuPixelKernels::decode_background(const BgDecodePixels&) {return {};}
 std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_affine(const AffinePixels&,std::shared_ptr<GpuPixelStorage>) { return {}; }
 std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_blur(const EffectorBlurPixels&,std::shared_ptr<GpuPixelStorage>) { return {}; }
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_displacement(const EffectorDisplacementPixels&,std::shared_ptr<GpuPixelStorage>) { return {}; }
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_vector(const EffectorVectorPixels&,std::shared_ptr<GpuPixelStorage>) { return {}; }
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_transform(const EffectorTransformPixels&,std::shared_ptr<GpuPixelStorage>) { return {}; }
+ResidentTemporalResult GpuPixelKernels::resident_effector_temporal(const EffectorTemporalPixels&) { return {}; }
 std::shared_ptr<GpuPixelStorage> GpuPixelKernels::store_pixels(std::span<const uint8_t>) { return {}; }
 PixelKernelResult GpuPixelKernels::pixel_transfer(const PixelTransferPixels&) { return {}; }
 PixelKernelResult GpuPixelKernels::effector_blur(const EffectorBlurPixels&) { return {}; }
@@ -338,7 +342,7 @@ bool valid_pixel_transfer(const PixelTransferPixels& p) {
 }
 PixelKernelResult compose_host_pixel_transfer(const PixelTransferPixels& p) {
     const uint64_t pixels=uint64_t(p.destination.width)*p.destination.height;
-    if(!choose_gpu(pixels,p.source_storage?0U:512U*512U))return {};
+    if(!choose_gpu(pixels,p.source_storage?65536U:512U*512U))return {};
     const auto result=backend(true).pixel_transfer(p);
     constexpr const char* names[]={"copy","source_fade","opaque_opacity","color_filter","alpha_opacity","clear"};
     return result.success?record(names[static_cast<uint32_t>(p.operation)],result,pixels):result;
@@ -516,6 +520,129 @@ PixelKernelResult compose_host_effector_temporal(const EffectorTemporalPixels& p
     if(!choose_gpu(pixels,256U*256U))return {};
     const auto result=backend(true).effector_temporal(p);
     return result.success?record("effector_temporal",result,pixels):result;
+}
+bool valid_resident_effector_displacement(const EffectorDisplacementPixels& p,const std::shared_ptr<GpuPixelStorage>& destination) {
+    const auto valid=[](const GlyphBitmapView& v,size_t bytes) {
+        return v.pixels.empty() && v.bytes_per_pixel==4 && v.width && v.height && bytes<=UINT32_MAX &&
+            v.stride>=uint64_t(v.width)*4 && uint64_t(v.byte_offset)+uint64_t(v.height-1)*v.stride+uint64_t(v.width)*4<=bytes;
+    };
+    if(!destination || !p.source_storage || !p.first_storage ||
+            !valid(p.destination,destination->size()) || !valid(p.source,p.source_storage->size()) ||
+            !valid(p.first,p.first_storage->size()) || p.strength>256 ||
+            p.source.format!=p.destination.format || (p.source.format!=1 && p.source.format!=2) || p.first.format!=4 ||
+            p.first.width<p.destination.width || p.first.height<p.destination.height)return false;
+    if(!p.second && p.strength==0 && (p.source.width!=p.destination.width || p.source.height!=p.destination.height))return false;
+    if(p.second && (!p.second_storage || !valid(*p.second,p.second_storage->size()) ||
+            p.second->format!=4 || p.second->width!=p.first.width || p.second->height!=p.first.height))return false;
+    return true;
+}
+std::shared_ptr<GpuPixelStorage> compose_host_resident_effector_displacement(const EffectorDisplacementPixels& p,std::shared_ptr<GpuPixelStorage> destination) {
+    const uint64_t pixels=uint64_t(p.destination.width)*p.destination.height;
+    if(!choose_gpu(pixels,256U*256U) || !valid_resident_effector_displacement(p,destination))return {};
+    const auto start=debug_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    auto result=backend(true).resident_effector_displacement(p,std::move(destination));
+    if(result)record("resident_effector_displacement",{true,true,debug_enabled()?static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count()):0},pixels);
+    return result;
+}
+bool valid_resident_effector_vector(const EffectorVectorPixels& p,const std::shared_ptr<GpuPixelStorage>& destination) {
+    const auto valid=[](const GlyphBitmapView& v,size_t bytes,uint32_t bpp) {
+        return v.pixels.empty() && v.bytes_per_pixel==bpp && v.width && v.height && bytes<=UINT32_MAX &&
+            v.stride>=uint64_t(v.width)*bpp && uint64_t(v.byte_offset)+uint64_t(v.height-1)*v.stride+uint64_t(v.width)*bpp<=bytes;
+    };
+    if(!destination || !p.source_storage || !p.normal_storage ||
+            !valid(p.destination,destination->size(),4) || !valid(p.source,p.source_storage->size(),4) ||
+            !valid(p.normal,p.normal_storage->size(),6) || p.coefficients.empty() ||
+            p.coefficients.size()>UINT32_MAX/4 || p.source.format!=p.destination.format ||
+            (p.source.format!=1 && p.source.format!=2) || p.normal.format!=6 ||
+            p.destination.width!=p.source.width || p.destination.height!=p.source.height ||
+            p.normal.width!=p.source.width || p.normal.height!=p.source.height)return false;
+    if(!p.rectangular_bounds && (p.source.stride%4 || p.source.stride/4>65535 ||
+            uint64_t(p.source.byte_offset)+uint64_t(p.source.stride)*p.source.height>p.source_storage->size()))return false;
+    if(p.coefficients.size()<65536) {
+        // Cache max normal-map index per immutable GpuPixelStorage (weak_ptr prevents ABA).
+        struct NormalMaxCache {
+            std::weak_ptr<GpuPixelStorage> storage;
+            uint32_t byte_offset=0,stride=0,width=0,height=0,max_index=0;
+        };
+        static thread_local std::array<NormalMaxCache,4> cache{};
+        static thread_local size_t next_slot=0;
+        std::optional<uint32_t> max_index;
+        for(const auto& entry:cache) {
+            if(auto locked=entry.storage.lock(); locked==p.normal_storage &&
+                    entry.byte_offset==p.normal.byte_offset && entry.stride==p.normal.stride &&
+                    entry.width==p.normal.width && entry.height==p.normal.height) {
+                max_index=entry.max_index;break;
+            }
+        }
+        if(!max_index) {
+            const uint8_t* mapped=p.normal_storage->mapped_bytes();
+            if(!mapped)return false;
+            uint32_t found=0;
+            for(uint32_t y=0;y<p.normal.height;++y) {
+                const uint8_t* row=mapped+p.normal.byte_offset+uint64_t(y)*p.normal.stride;
+                for(uint32_t x=0;x<p.normal.width;++x) {
+                    const uint32_t idx=uint32_t(row[uint64_t(x)*6+4])|(uint32_t(row[uint64_t(x)*6+5])<<8);
+                    if(idx>found)found=idx;
+                }
+            }
+            cache[next_slot]={p.normal_storage,p.normal.byte_offset,p.normal.stride,p.normal.width,p.normal.height,found};
+            next_slot=(next_slot+1)%cache.size();
+            max_index=found;
+        }
+        if(*max_index>=p.coefficients.size())return false;
+    }
+    return true;
+}
+std::shared_ptr<GpuPixelStorage> compose_host_resident_effector_vector(const EffectorVectorPixels& p,std::shared_ptr<GpuPixelStorage> destination) {
+    const uint64_t pixels=uint64_t(p.destination.width)*p.destination.height;
+    if(!choose_gpu(pixels,256U*256U) || !valid_resident_effector_vector(p,destination))return {};
+    const auto start=debug_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    auto result=backend(true).resident_effector_vector(p,std::move(destination));
+    if(result)record("resident_effector_vector",{true,true,debug_enabled()?static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count()):0},pixels);
+    return result;
+}
+bool valid_resident_effector_transform(const EffectorTransformPixels& p,const std::shared_ptr<GpuPixelStorage>& destination) {
+    if(!p.bilinear && (p.source.width>32767 || p.source.height>32767 || p.source.stride>131068 ||
+            p.source.stride%4 || p.destination.stride%4))return false;
+    const auto valid=[](const GlyphBitmapView& v,size_t bytes) {
+        return v.pixels.empty() && v.bytes_per_pixel==4 && v.width && v.height && bytes<=UINT32_MAX &&
+            v.stride>=uint64_t(v.width)*4 && uint64_t(v.byte_offset)+uint64_t(v.height-1)*v.stride+uint64_t(v.width)*4<=bytes;
+    };
+    return destination && p.source_storage && valid(p.destination,destination->size()) &&
+        valid(p.source,p.source_storage->size()) && p.destination.format==p.source.format &&
+        (p.source.format==1 || p.source.format==2);
+}
+std::shared_ptr<GpuPixelStorage> compose_host_resident_effector_transform(const EffectorTransformPixels& p,std::shared_ptr<GpuPixelStorage> destination) {
+    const uint64_t pixels=uint64_t(p.destination.width)*p.destination.height;
+    if(!choose_gpu(pixels,256U*256U) || !valid_resident_effector_transform(p,destination))return {};
+    const auto start=debug_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    auto result=backend(true).resident_effector_transform(p,std::move(destination));
+    if(result)record("resident_effector_transform",{true,true,debug_enabled()?static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count()):0},pixels);
+    return result;
+}
+bool valid_resident_effector_temporal(const EffectorTemporalPixels& p) {
+    const auto valid=[](const GlyphBitmapView& v,size_t bytes) {
+        return v.pixels.empty() && v.bytes_per_pixel==4 && v.width && v.height && bytes<=UINT32_MAX &&
+            v.stride>=uint64_t(v.width)*4 && uint64_t(v.byte_offset)+uint64_t(v.height-1)*v.stride+uint64_t(v.width)*4<=bytes;
+    };
+    return p.scene_storage && p.history_storage &&
+        valid(p.scene,p.scene_storage->size()) && valid(p.history,p.history_storage->size()) &&
+        p.scene.format==p.history.format && (p.scene.format==1 || p.scene.format==2) &&
+        p.history.width<=p.scene.width && p.history.height<=p.scene.height &&
+        p.history.stride>=uint64_t(p.scene.width)*4 &&
+        uint64_t(p.history.byte_offset)+uint64_t(p.scene.height-1)*p.history.stride+uint64_t(p.scene.width)*4<=p.history_storage->size();
+}
+ResidentTemporalResult compose_host_resident_effector_temporal(const EffectorTemporalPixels& p) {
+    const uint64_t pixels=uint64_t(p.scene.width)*p.scene.height;
+    if(!choose_gpu(pixels,256U*256U) || !valid_resident_effector_temporal(p))return {};
+    const auto start=debug_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    auto result=backend(true).resident_effector_temporal(p);
+    if(result.scene && result.history)record("resident_effector_temporal",{true,true,debug_enabled()?static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count()):0},pixels);
+    return result;
 }
 
 }

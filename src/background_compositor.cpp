@@ -1,6 +1,7 @@
 #include "bgiplayer/vm.hpp"
 #include "bgiplayer/gpu_pixel_kernels.hpp"
 #include "bgiplayer/gpu_exact_pixel_ops.hpp"
+#include "bgiplayer/pixel_region.hpp"
 #include "bgiplayer/background_motion.hpp"
 #include "bgiplayer/background_transform.hpp"
 
@@ -291,6 +292,9 @@ bool VM::compose_main_background_at(uint32_t destination,
                 static_cast<std::size_t>(output.stride) * output.height) {
             return fail("background clear destination stride or capacity is invalid");
         }
+        if (exact_pixels(output,ExactPixelOperation::Fill)) {
+            refresh_bgra_mirror(output);return true;
+        }
         if(compose_host_pixel_transfer({{output.pixels,0,output.stride,output.width,output.height,output.format,output.bytes_per_pixel},
                 {},PixelTransferOperation::Clear}).success) {
             refresh_bgra_mirror(output);return true;
@@ -310,7 +314,7 @@ bool VM::compose_main_background_at(uint32_t destination,
     // 00423DB0 crops the source descriptor with 00409CB0, then invokes
     // 0040B760(mode=80h,param=0,threading=1). It deliberately ignores the
     // crop's return value: an empty intersection leaves the source intact.
-    const auto& input = source->second;
+    auto& input = source->second;
     int32_t left = std::max<int32_t>(0, callback.destination_left);
     int32_t top = std::max<int32_t>(0, callback.destination_top);
     int32_t right = std::min<int32_t>(
@@ -322,27 +326,47 @@ bool VM::compose_main_background_at(uint32_t destination,
         right = static_cast<int32_t>(input.width - 1U);
         bottom = static_cast<int32_t>(input.height - 1U);
     }
-    GraphicsSurface view;
-    view.width = static_cast<uint32_t>(right - left) + 1U;
-    view.height = static_cast<uint32_t>(bottom - top) + 1U;
-    view.format = input.format;
-    view.bytes_per_pixel = input.bytes_per_pixel;
-    view.stride = view.width * view.bytes_per_pixel;
-    view.pixels.resize(static_cast<std::size_t>(view.stride) * view.height);
-    const std::size_t base = static_cast<std::size_t>(top) * input.stride +
-        static_cast<std::size_t>(left) * input.bytes_per_pixel;
     if (input.stride <
             static_cast<std::size_t>(input.width) * input.bytes_per_pixel ||
         input.pixels.size() <
             static_cast<std::size_t>(input.stride) * input.height) {
         return fail("background source stride or pixel capacity is invalid");
     }
-    for (std::size_t row = 0; row < view.height; ++row) {
-        std::copy_n(input.pixels.begin() +
-                        static_cast<std::ptrdiff_t>(base + row * input.stride),
-                    view.stride,
-                    view.pixels.begin() +
-                        static_cast<std::ptrdiff_t>(row * view.stride));
+    const uint32_t view_width = static_cast<uint32_t>(right - left) + 1U;
+    const uint32_t view_height = static_cast<uint32_t>(bottom - top) + 1U;
+    // Uncropped background copy: blit directly from the original bitmap so
+    // accelerate_bitmap_transfer can share its resident GPU storage zero-copy.
+    if (left == 0 && top == 0 &&
+        view_width == input.width && view_height == input.height) {
+        if (!record_bitmap_blit(destination, bitmap, 0, 0, 0x80U, 0U))
+            return fail("background bitmap copy failed");
+        return true;
+    }
+    GraphicsSurface view;
+    view.width = view_width;
+    view.height = view_height;
+    view.format = input.format;
+    view.bytes_per_pixel = input.bytes_per_pixel;
+    view.stride = view.width * view.bytes_per_pixel;
+    const std::size_t base = static_cast<std::size_t>(top) * input.stride +
+        static_cast<std::size_t>(left) * input.bytes_per_pixel;
+    bool gpu_cropped = false;
+    if (!retain_cpu_pixel_copies() && input.pixels.offload()) {
+        if (auto cropped = crop_host_pixel_storage(
+                input.pixels.gpu_storage(), base, input.stride, view.stride, view.height)) {
+            view.pixels.replace_gpu_storage(std::move(cropped));
+            gpu_cropped = true;
+        }
+    }
+    if (!gpu_cropped) {
+        view.pixels.resize(static_cast<std::size_t>(view.stride) * view.height);
+        for (std::size_t row = 0; row < view.height; ++row) {
+            std::copy_n(input.pixels.begin() +
+                            static_cast<std::ptrdiff_t>(base + row * input.stride),
+                        view.stride,
+                        view.pixels.begin() +
+                            static_cast<std::ptrdiff_t>(row * view.stride));
+        }
     }
     uint32_t temporary = 0xFFFFFFFFU;
     while (graphics_surfaces_.count(temporary) != 0) {

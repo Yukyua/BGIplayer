@@ -55,6 +55,10 @@ bool VM::compose_filter_at(uint32_t destination, uint32_t object,
     auto& out=target->second;
     const auto exact_filter = [&](ExactPixelOperation operation, GraphicsSurface& source, uint32_t source_offset=0) {
         if(!exact_pixels_worthwhile(out.width,out.height,bool(out.pixels.gpu_storage())))return false;
+        if(!retain_cpu_pixel_copies()) {
+            (void)out.pixels.offload();
+            if(&source!=&out)(void)source.pixels.offload();
+        }
         const auto read_view=[](const PixelBuffer& bytes) {
             if(bytes.gpu_storage())return std::span<uint8_t>{};
             const auto cpu=bytes.upload_bytes();
@@ -66,6 +70,18 @@ bool VM::compose_filter_at(uint32_t destination, uint32_t object,
             {},operation};
         pixels.destination_storage=out.pixels.gpu_storage();
         pixels.source_storage=source.pixels.gpu_storage();
+        const bool overwrites_all=
+            (operation==ExactPixelOperation::FilterRgb555 ||
+             operation==ExactPixelOperation::FilterAddSub ||
+             operation==ExactPixelOperation::FilterLuminance ||
+             operation==ExactPixelOperation::FilterXor) &&
+            out.stride==uint64_t(out.width)*out.bytes_per_pixel &&
+            out.pixels.size()==uint64_t(out.stride)*out.height;
+        if(overwrites_all) {
+            pixels.destination.pixels={};
+            pixels.destination_storage={};
+            pixels.destination_bytes=out.pixels.size();
+        }
         pixels.parameters[0]=f.field_14c;
         pixels.parameters[1]=weight;
         pixels.parameters[2]=f.field_154;
@@ -148,6 +164,16 @@ bool VM::compose_filter_at(uint32_t destination, uint32_t object,
             return fail("black source-alpha filter rejected its pixel views");
         refresh_bgra_mirror(out);
         return true;
+    }
+    if (!retain_cpu_pixel_copies() && out.pixels.offload()) {
+        if (auto result = compose_host_resident_transfer(
+                {{{},0,out.stride,out.width,out.height,out.format,4},
+                 {},PixelTransferOperation::ColorFilter,weight,f.field_14c,{}},
+                out.pixels.gpu_storage())) {
+            out.pixels.replace_gpu_storage(std::move(result));
+            refresh_bgra_mirror(out);
+            return true;
+        }
     }
     if(compose_host_pixel_transfer({{out.pixels,0,out.stride,out.width,out.height,out.format,4},
             {},PixelTransferOperation::ColorFilter,weight,f.field_14c}).success) {

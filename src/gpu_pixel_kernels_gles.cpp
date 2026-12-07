@@ -747,6 +747,10 @@ std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_blur(
  args[20]=src.width;args[21]=src.height;
  return resident_gles_compute(impl_->device,destination,p.source_storage,args,true);
 }
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_displacement(const EffectorDisplacementPixels&,std::shared_ptr<GpuPixelStorage>) {return {};}
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_vector(const EffectorVectorPixels&,std::shared_ptr<GpuPixelStorage>) {return {};}
+std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_transform(const EffectorTransformPixels&,std::shared_ptr<GpuPixelStorage>) {return {};}
+ResidentTemporalResult GpuPixelKernels::resident_effector_temporal(const EffectorTemporalPixels&) {return {};}
 std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_affine(
     const AffinePixels& p,std::shared_ptr<GpuPixelStorage> destination) {
  if(!available()||!valid_resident_affine(p,destination))return {};

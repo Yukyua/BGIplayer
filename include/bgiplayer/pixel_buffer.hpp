@@ -1,5 +1,6 @@
 #pragma once
 #include "bgiplayer/pixel_storage.hpp"
+#include <atomic>
 #include <initializer_list>
 #include <stdexcept>
 #include <utility>
@@ -10,31 +11,45 @@ namespace bgiplayer {
 class PixelBuffer {
     mutable std::vector<uint8_t> cpu_;
     mutable std::shared_ptr<GpuPixelStorage> gpu_;
+    static std::atomic<uint64_t>& dirty_epoch_counter() {
+        static std::atomic<uint64_t> counter{1};
+        return counter;
+    }
+    static void mark_cpu_dirty() {
+        dirty_epoch_counter().fetch_add(1, std::memory_order_relaxed);
+    }
     void materialize(bool write) const {
         if(cpu_.empty() && gpu_) {
             std::vector<uint8_t> bytes(gpu_->size());
             if(!gpu_->read(bytes))throw std::runtime_error("GPU bitmap readback failed");
             cpu_=std::move(bytes);
+            mark_cpu_dirty();
         }
-        if(write)gpu_.reset();
+        if(write) {
+            if(gpu_)mark_cpu_dirty();
+            gpu_.reset();
+        }
     }
 public:
+    static uint64_t cpu_dirty_epoch() {
+        return dirty_epoch_counter().load(std::memory_order_relaxed);
+    }
     using value_type=uint8_t;
     using iterator=std::vector<uint8_t>::iterator;
     using const_iterator=std::vector<uint8_t>::const_iterator;
     using reverse_iterator=std::vector<uint8_t>::reverse_iterator;
     using const_reverse_iterator=std::vector<uint8_t>::const_reverse_iterator;
     PixelBuffer()=default;
-    PixelBuffer(const PixelBuffer& other):gpu_(other.gpu_) {if(!gpu_)cpu_=other.cpu_;}
+    PixelBuffer(const PixelBuffer& other):gpu_(other.gpu_) {if(!gpu_){cpu_=other.cpu_;if(!cpu_.empty())mark_cpu_dirty();}}
     PixelBuffer(PixelBuffer&&)=default;
-    explicit PixelBuffer(const std::vector<uint8_t>& bytes):cpu_(bytes) {}
-    explicit PixelBuffer(std::vector<uint8_t>&& bytes):cpu_(std::move(bytes)) {}
-    PixelBuffer(std::initializer_list<uint8_t> bytes):cpu_(bytes) {}
+    explicit PixelBuffer(const std::vector<uint8_t>& bytes):cpu_(bytes) {if(!cpu_.empty())mark_cpu_dirty();}
+    explicit PixelBuffer(std::vector<uint8_t>&& bytes):cpu_(std::move(bytes)) {if(!cpu_.empty())mark_cpu_dirty();}
+    PixelBuffer(std::initializer_list<uint8_t> bytes):cpu_(bytes) {if(!cpu_.empty())mark_cpu_dirty();}
     PixelBuffer& operator=(const PixelBuffer& other) {if(this!=&other){PixelBuffer copy(other);swap(copy);}return *this;}
     PixelBuffer& operator=(PixelBuffer&&)=default;
-    PixelBuffer& operator=(const std::vector<uint8_t>& bytes) {cpu_=bytes;gpu_.reset();return *this;}
-    PixelBuffer& operator=(std::vector<uint8_t>&& bytes) {cpu_=std::move(bytes);gpu_.reset();return *this;}
-    PixelBuffer& operator=(std::initializer_list<uint8_t> bytes) {cpu_=bytes;gpu_.reset();return *this;}
+    PixelBuffer& operator=(const std::vector<uint8_t>& bytes) {cpu_=bytes;gpu_.reset();if(!cpu_.empty())mark_cpu_dirty();return *this;}
+    PixelBuffer& operator=(std::vector<uint8_t>&& bytes) {cpu_=std::move(bytes);gpu_.reset();if(!cpu_.empty())mark_cpu_dirty();return *this;}
+    PixelBuffer& operator=(std::initializer_list<uint8_t> bytes) {cpu_=bytes;gpu_.reset();if(!cpu_.empty())mark_cpu_dirty();return *this;}
     size_t size() const {return cpu_.empty() && gpu_?gpu_->size():cpu_.size();}
     bool empty() const {return size()==0;}
     size_t capacity() const {return cpu_.capacity();}
@@ -71,23 +86,23 @@ public:
     size_t max_size() const {return cpu_.max_size();}
     void reserve(size_t n) {materialize(true);cpu_.reserve(n);}
     void shrink_to_fit() {materialize(true);cpu_.shrink_to_fit();}
-    void push_back(uint8_t byte) {materialize(true);cpu_.push_back(byte);}
+    void push_back(uint8_t byte) {materialize(true);cpu_.push_back(byte);mark_cpu_dirty();}
     void pop_back() {materialize(true);cpu_.pop_back();}
     iterator erase(const_iterator at) {materialize(true);return cpu_.erase(at);}
     iterator erase(const_iterator first,const_iterator last) {materialize(true);return cpu_.erase(first,last);}
-    iterator insert(const_iterator at,uint8_t byte) {materialize(true);return cpu_.insert(at,byte);}
-    template<class I> iterator insert(const_iterator at,I first,I last) {materialize(true);return cpu_.insert(at,first,last);}
+    iterator insert(const_iterator at,uint8_t byte) {materialize(true);mark_cpu_dirty();return cpu_.insert(at,byte);}
+    template<class I> iterator insert(const_iterator at,I first,I last) {materialize(true);mark_cpu_dirty();return cpu_.insert(at,first,last);}
     // Full replacement never needs to download the previous GPU contents.
-    uint8_t* overwrite(size_t size) {gpu_.reset();cpu_.resize(size);return cpu_.data();}
+    uint8_t* overwrite(size_t size) {gpu_.reset();cpu_.resize(size);if(size)mark_cpu_dirty();return cpu_.data();}
     void clear() {cpu_.clear();gpu_.reset();}
-    void resize(size_t size) {if(size==this->size())return;if(!size){clear();return;}materialize(true);cpu_.resize(size);}
-    void resize(size_t size,uint8_t value) {if(size==this->size())return;if(!size){clear();return;}materialize(true);cpu_.resize(size,value);}
-    template<class I> void assign(I first,I last) {gpu_.reset();cpu_.assign(first,last);}
-    void assign(size_t count,uint8_t value) {gpu_.reset();cpu_.assign(count,value);}
+    void resize(size_t size) {if(size==this->size())return;if(!size){clear();return;}materialize(true);cpu_.resize(size);mark_cpu_dirty();}
+    void resize(size_t size,uint8_t value) {if(size==this->size())return;if(!size){clear();return;}materialize(true);cpu_.resize(size,value);mark_cpu_dirty();}
+    template<class I> void assign(I first,I last) {gpu_.reset();cpu_.assign(first,last);if(!cpu_.empty())mark_cpu_dirty();}
+    void assign(size_t count,uint8_t value) {gpu_.reset();cpu_.assign(count,value);if(count)mark_cpu_dirty();}
     void swap(PixelBuffer& other) noexcept {cpu_.swap(other.cpu_);gpu_.swap(other.gpu_);}
-    void swap(std::vector<uint8_t>& other) {materialize(true);cpu_.swap(other);}
+    void swap(std::vector<uint8_t>& other) {materialize(true);cpu_.swap(other);if(!cpu_.empty())mark_cpu_dirty();}
     const std::vector<uint8_t>& cpu_pixels() const {materialize(false);return cpu_;}
-    std::vector<uint8_t>& cpu_pixels() {materialize(true);return cpu_;}
+    std::vector<uint8_t>& cpu_pixels() {materialize(true);mark_cpu_dirty();return cpu_;}
     operator const std::vector<uint8_t>&() const & {return cpu_pixels();}
     operator std::vector<uint8_t>&() & {return cpu_pixels();}
     std::vector<uint8_t> take_cpu_pixels() && {materialize(true);return std::move(cpu_);}

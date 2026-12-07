@@ -80,25 +80,44 @@ struct EffectorDisplacementPixels {
     std::optional<GlyphBitmapView> second;
     uint32_t strength;
     bool bilinear;
+    std::shared_ptr<GpuPixelStorage> source_storage{};
+    std::shared_ptr<GpuPixelStorage> first_storage{};
+    std::shared_ptr<GpuPixelStorage> second_storage{};
 };
 bool valid_effector_displacement(const EffectorDisplacementPixels& pixels);
+bool valid_resident_effector_displacement(const EffectorDisplacementPixels& pixels,
+    const std::shared_ptr<GpuPixelStorage>& destination);
 struct EffectorVectorPixels {
     GlyphBitmapView destination,source,normal;
     std::span<const uint32_t> coefficients;
     bool bilinear,rectangular_bounds=true;
+    std::shared_ptr<GpuPixelStorage> source_storage{};
+    std::shared_ptr<GpuPixelStorage> normal_storage{};
 };
 bool valid_effector_vector(const EffectorVectorPixels& pixels);
+bool valid_resident_effector_vector(const EffectorVectorPixels& pixels,
+    const std::shared_ptr<GpuPixelStorage>& destination);
 struct EffectorTransformPixels {
     GlyphBitmapView destination,source;
     std::array<int32_t,6> matrix;
     bool bilinear;
+    std::shared_ptr<GpuPixelStorage> source_storage{};
 };
 bool valid_effector_transform(const EffectorTransformPixels& pixels);
+bool valid_resident_effector_transform(const EffectorTransformPixels& pixels,
+    const std::shared_ptr<GpuPixelStorage>& destination);
 struct EffectorTemporalPixels {
     GlyphBitmapView scene,history;
     uint32_t strength;
+    std::shared_ptr<GpuPixelStorage> scene_storage{};
+    std::shared_ptr<GpuPixelStorage> history_storage{};
 };
 bool valid_effector_temporal(const EffectorTemporalPixels& pixels);
+bool valid_resident_effector_temporal(const EffectorTemporalPixels& pixels);
+struct ResidentTemporalResult {
+    std::shared_ptr<GpuPixelStorage> scene;
+    std::shared_ptr<GpuPixelStorage> history;
+};
 struct PixelKernelResult {
     bool success = false;
     bool used_gpu = false;
@@ -129,6 +148,13 @@ public:
         std::shared_ptr<GpuPixelStorage> destination);
     std::shared_ptr<GpuPixelStorage> resident_effector_blur(const EffectorBlurPixels& pixels,
         std::shared_ptr<GpuPixelStorage> destination);
+    std::shared_ptr<GpuPixelStorage> resident_effector_displacement(const EffectorDisplacementPixels& pixels,
+        std::shared_ptr<GpuPixelStorage> destination);
+    std::shared_ptr<GpuPixelStorage> resident_effector_vector(const EffectorVectorPixels& pixels,
+        std::shared_ptr<GpuPixelStorage> destination);
+    std::shared_ptr<GpuPixelStorage> resident_effector_transform(const EffectorTransformPixels& pixels,
+        std::shared_ptr<GpuPixelStorage> destination);
+    ResidentTemporalResult resident_effector_temporal(const EffectorTemporalPixels& pixels);
     PixelKernelResult layer_composite(const LayerCompositePixels& pixels);
     // Ordered, immutable resident layers sharing one destination allocation.
     // Failure never publishes a partial result to CPU destination storage.
@@ -166,6 +192,13 @@ std::shared_ptr<GpuPixelStorage> compose_host_resident_affine(const AffinePixels
     std::shared_ptr<GpuPixelStorage> destination);
 std::shared_ptr<GpuPixelStorage> compose_host_resident_effector_blur(const EffectorBlurPixels& pixels,
     std::shared_ptr<GpuPixelStorage> destination);
+std::shared_ptr<GpuPixelStorage> compose_host_resident_effector_displacement(const EffectorDisplacementPixels& pixels,
+    std::shared_ptr<GpuPixelStorage> destination);
+std::shared_ptr<GpuPixelStorage> compose_host_resident_effector_vector(const EffectorVectorPixels& pixels,
+    std::shared_ptr<GpuPixelStorage> destination);
+std::shared_ptr<GpuPixelStorage> compose_host_resident_effector_transform(const EffectorTransformPixels& pixels,
+    std::shared_ptr<GpuPixelStorage> destination);
+ResidentTemporalResult compose_host_resident_effector_temporal(const EffectorTemporalPixels& pixels);
 // Fast-policy dispatch, but integer mask results retain exact CPU byte values.
 PixelKernelResult compose_host_fast_background_mask(const BackgroundMaskPixels& pixels);
 std::shared_ptr<GpuPixelStorage> compose_host_resident_background_mask(const BackgroundMaskPixels& pixels,

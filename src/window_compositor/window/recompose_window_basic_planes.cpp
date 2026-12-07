@@ -198,7 +198,11 @@ bool VM::recompose_window_basic_planes(uint32_t window) {
                         if(record->animation_angle_q16 || record->render_effect)return false;
                         const auto image=graphics_surfaces_.find(icon_render_bitmap(*owner,index));
                         if(image==graphics_surfaces_.end() || image->second.format!=2 ||
-                                image->second.bytes_per_pixel!=4 || !image->second.pixels.gpu_storage())return false;
+                                image->second.bytes_per_pixel!=4)return false;
+                        if(!image->second.pixels.gpu_storage()) {
+                            if(retain_cpu_pixel_copies() || !materialize_graphics_pixels(image->second) ||
+                                    !image->second.pixels.offload())return false;
+                        }
                         const auto& source=image->second;
                         right=std::min(right,x+static_cast<int32_t>(source.width)-1);
                         bottom=std::min(bottom,y+static_cast<int32_t>(source.height)-1);

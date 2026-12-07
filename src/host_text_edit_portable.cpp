@@ -229,6 +229,9 @@ public:
         }
         dirty_=true;return true;
     }
+    bool has_overlay() const override {
+        return state_.is_open() && state_.visible();
+    }
     void render() override {
         if(!state_.is_open() || !state_.visible())return;
         if(dirty_){rasterize();dirty_=false;}

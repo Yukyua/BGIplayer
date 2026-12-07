@@ -28,8 +28,12 @@ public:
     DisplayFrameTextureCache() = default;
     DisplayFrameTextureCache(const DisplayFrameTextureCache&) = delete;
     DisplayFrameTextureCache& operator=(const DisplayFrameTextureCache&) = delete;
-    ~DisplayFrameTextureCache() { SDL_DestroyTexture(raw_texture_);SDL_DestroyTexture(texture_); }
+    ~DisplayFrameTextureCache() {
+        if (raw_texture_) SDL_DestroyTexture(raw_texture_);
+        if (texture_) SDL_DestroyTexture(texture_);
+    }
 
+    uint64_t generation() const { return generation_; }
     bool matches(SDL_Renderer* renderer, int width, int height) const {
         return valid_ && renderer_ == renderer && width_ == width && height_ == height;
     }

@@ -14,10 +14,39 @@ uint32_t VM::set_window_background(uint32_t handle, int32_t bitmap) {
     }
     auto& window = object->second;
     const auto bytes = bitmap_bytes_per_pixel(window.plane_format);
-    window.background_plane.assign(static_cast<std::size_t>(window.width) * window.height * bytes, 0);
-    if (bitmap != -1 && !draw_window_plane(handle, 0, 0,
-            static_cast<uint32_t>(bitmap), 0x80, 0, false)) {
-        return 2;
+    const std::size_t plane_size = static_cast<std::size_t>(window.width) * window.height * bytes;
+    bool copied_direct = false;
+    if (bitmap != -1) {
+        auto source = graphics_surfaces_.find(static_cast<uint32_t>(bitmap));
+        if (source != graphics_surfaces_.end() &&
+            source->second.width == window.width &&
+            source->second.height == window.height &&
+            source->second.format == window.plane_format &&
+            source->second.bytes_per_pixel == bytes &&
+            source->second.stride == window.width * bytes &&
+            materialize_graphics_pixels(source->second) &&
+            source->second.pixels.size() == plane_size) {
+            if (!retain_cpu_pixel_copies()) {
+                (void)source->second.pixels.offload();
+            }
+            window.background_plane = source->second.pixels;
+            copied_direct = true;
+        }
+    }
+    if (!copied_direct) {
+        if (!retain_cpu_pixel_copies()) {
+            if (auto empty = store_host_filled_pixels(plane_size, 0)) {
+                window.background_plane.replace_gpu_storage(std::move(empty));
+            } else {
+                window.background_plane.assign(plane_size, 0);
+            }
+        } else {
+            window.background_plane.assign(plane_size, 0);
+        }
+        if (bitmap != -1 && !draw_window_plane(handle, 0, 0,
+                static_cast<uint32_t>(bitmap), 0x80, 0, false)) {
+            return 2;
+        }
     }
     window.background_bitmap = bitmap;
     window.background_active = bitmap != -1;

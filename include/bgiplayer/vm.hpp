@@ -20978,6 +20978,7 @@ private:
     uint32_t render_control_first_ = 1;
     uint32_t render_control_second_ = 0;
     uint32_t grp0_render_global_529c38_ = 0;
+    uint64_t last_bitmap_offload_epoch_ = 0;
     uint32_t grp0_render_global_529ba8_ = 0;
     uint32_t grp0_render_global_530ff4_ = 0;
     uint32_t grp0_render_global_530648_ = 0;

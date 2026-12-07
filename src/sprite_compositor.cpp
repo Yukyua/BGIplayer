@@ -6,6 +6,7 @@
 #include "bgiplayer/sprite_terminal_blend.hpp"
 #include "bgiplayer/background_transform.hpp"
 #include "bgiplayer/gpu_pixel_kernels.hpp"
+#include "bgiplayer/gpu_exact_pixel_ops.hpp"
 #include "bgiplayer/pixel_region.hpp"
 
 #include <array>
@@ -143,7 +144,23 @@ bool VM::compose_single_bitmap_sprite_at(uint32_t destination, uint32_t handle,
             for (uint32_t level=0;level<quantization;++level) {
                 GraphicsSurface next;next.width=(previous->width+1U)>>1U;next.height=(previous->height+1U)>>1U;
                 next.stride=next.width*4U;next.format=previous->format;next.bytes_per_pixel=4U;
-                next.pixels.resize(size_t(next.stride)*next.height);
+                const size_t next_bytes=size_t(next.stride)*next.height;
+                if (!retain_cpu_pixel_copies() &&
+                        exact_pixels_worthwhile(next.width,next.height,bool(previous->pixels.gpu_storage())) &&
+                        previous->pixels.offload()) {
+                    ExactPixelPixels req{
+                        {{},0,next.stride,next.width,next.height,next.format,4},
+                        {{},0,previous->stride,previous->width,previous->height,previous->format,4},
+                        {},ExactPixelOperation::SpriteReduction};
+                    req.destination_bytes=next_bytes;
+                    req.source_storage=previous->pixels.gpu_storage();
+                    if (auto reduced=compose_host_resident_exact_pixels(req)) {
+                        next.pixels.replace_gpu_storage(std::move(reduced));
+                        result=std::move(next);previous=&result;
+                        continue;
+                    }
+                }
+                next.pixels.resize(next_bytes);
                 if (!reduce_original_sprite_cache({next.pixels,0,next.stride,next.width,next.height,next.format,4},
                         {previous->pixels,0,previous->stride,previous->width,previous->height,previous->format,4}))
                     return false;
@@ -221,11 +238,19 @@ bool VM::compose_single_bitmap_sprite_at(uint32_t destination, uint32_t handle,
         // Failed/exact-policy admission falls through to the existing sampler
         // and materializes a const CPU view only if that path needs it.
         bool resident_affine=false;
-        if(!retain_cpu_pixel_copies() && !terminal_add_sub && angle==0 && sx>0x8000U && sy>0x8000U &&
+        if(!retain_cpu_pixel_copies() && !terminal_add_sub && sx>0U && sy>0U &&
                 source.stride<=32764U && out.stride<=2147483647U &&
                 out.pixels.offload() && source.pixels.offload()) {
+            // Flatten deferred/patched GPU chains on GPU so resident_affine
+            // never falls back to CPU readback on a window capture.
+            if(auto s_gpu=source.pixels.gpu_storage(); s_gpu && !s_gpu->native_handle("metal-buffer")) {
+                if(auto concrete=s_gpu->concrete_storage())source.pixels.replace_gpu_storage(std::move(concrete));
+            }
+            if(auto d_gpu=out.pixels.gpu_storage(); d_gpu && !d_gpu->native_handle("metal-buffer")) {
+                if(auto concrete=d_gpu->concrete_storage())out.pixels.replace_gpu_storage(std::move(concrete));
+            }
             const auto matrix=inverse_sprite_affine_q16(
-                position_q16(x,0x2F4U,0x2BCU),position_q16(y,0x2F8U,0x2C0U),origin_x,origin_y,0,sx,sy);
+                position_q16(x,0x2F4U,0x2BCU),position_q16(y,0x2F8U,0x2C0U),origin_x,origin_y,angle,sx,sy);
             if(matrix) {
                 if(auto result=compose_host_resident_affine({{},out.width,out.height,out.stride,
                         {},source.width,source.height,source.stride,*matrix,parameter,
@@ -234,10 +259,10 @@ bool VM::compose_single_bitmap_sprite_at(uint32_t destination, uint32_t handle,
                 }
             }
         }
-        if(!resident_affine && !terminal_add_sub && angle==0 && sx>0x8000U && sy>0x8000U &&
+        if(!resident_affine && !terminal_add_sub && sx>0U && sy>0U &&
                 source.stride<=32764U && out.stride<=2147483647U && source.pixels.gpu_storage()) {
             const auto matrix=inverse_sprite_affine_q16(
-                position_q16(x,0x2F4U,0x2BCU),position_q16(y,0x2F8U,0x2C0U),origin_x,origin_y,0,sx,sy);
+                position_q16(x,0x2F4U,0x2BCU),position_q16(y,0x2F8U,0x2C0U),origin_x,origin_y,angle,sx,sy);
             if(matrix)resident_affine=compose_host_fast_affine({out.pixels,out.width,out.height,out.stride,
                 {},source.width,source.height,source.stride,*matrix,parameter,
                 object_raw_field(handle,0x298U)!=0U,true,source.pixels.gpu_storage()}).success;
@@ -487,15 +512,22 @@ bool VM::execute_display_callback(const DisplayBitmapDraw& callback,
     // cropped descriptors read only their rows and publish a local patch.
     const bool full_view=base==0 && width==target->second.width && height==target->second.height &&
         target_stride==view.stride;
-    const auto original_owner=target->second.pixels.gpu_storage();
+    auto original_owner=target->second.pixels.gpu_storage();
+    if(!full_view && !retain_cpu_pixel_copies() && original_owner && !original_owner->fast_ranges()) {
+        if(auto concrete=original_owner->concrete_storage(); concrete && concrete->fast_ranges()) {
+            target->second.pixels.replace_gpu_storage(concrete);
+            original_owner=std::move(concrete);
+        }
+    }
     const bool local_resident=!retain_cpu_pixel_copies() && original_owner && original_owner->fast_ranges();
+    const bool crop_on_gpu=local_resident && uint64_t(width)*height>65536U;
     if(full_view) {
         // A covering background frequently replaces a fresh CPU allocation.
         // Do not upload that old canvas solely to discard it in RawCopy/Fill.
         if(!retain_cpu_pixel_copies() && callback.display_object!=main_background_handle)
             (void)target->second.pixels.offload();
         view.pixels=target->second.pixels;
-    } else if(auto cropped=local_resident?crop_host_pixel_storage(original_owner,base,target_stride,view.stride,height):nullptr) {
+    } else if(auto cropped=crop_on_gpu?crop_host_pixel_storage(original_owner,base,target_stride,view.stride,height):nullptr) {
         view.pixels.replace_gpu_storage(std::move(cropped));
     } else {
         view.pixels.resize(static_cast<std::size_t>(view.stride)*height);

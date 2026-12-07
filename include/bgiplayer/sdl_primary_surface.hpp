@@ -12,12 +12,35 @@ public:
     SdlPrimarySurface() = default;
     SdlPrimarySurface(const SdlPrimarySurface&) = delete;
     SdlPrimarySurface& operator=(const SdlPrimarySurface&) = delete;
-    ~SdlPrimarySurface() { SDL_DestroyTexture(texture_); }
+    ~SdlPrimarySurface() { if (texture_) SDL_DestroyTexture(texture_); }
+
+    bool can_reuse_frame(SDL_Renderer* renderer, int width, int height,
+                         uint64_t frame_generation, int shake_x, int shake_y,
+                         uint32_t filter_mode) const {
+        return frame_valid_ && texture_ != nullptr &&
+            renderer_ == renderer && width_ == width && height_ == height &&
+            frame_generation_ == frame_generation &&
+            frame_shake_x_ == shake_x && frame_shake_y_ == shake_y &&
+            filter_mode_ == filter_mode;
+    }
+
+    void mark_frame(uint64_t frame_generation, int shake_x, int shake_y,
+                    uint32_t filter_mode) {
+        frame_valid_ = true;
+        frame_generation_ = frame_generation;
+        frame_shake_x_ = shake_x;
+        frame_shake_y_ = shake_y;
+        filter_mode_ = filter_mode;
+    }
+
+    void invalidate_frame() { frame_valid_ = false; }
 
     bool begin(SDL_Renderer* renderer, int width, int height, uint32_t filter_mode = 2) {
         if (renderer_ != renderer || width_ != width || height_ != height) {
-            SDL_DestroyTexture(texture_);
+            if (texture_) SDL_DestroyTexture(texture_);
             texture_ = nullptr;
+            frame_valid_ = false;
+            filter_mode_applied_ = false;
         }
         if (!texture_) {
             renderer_ = renderer;
@@ -27,12 +50,17 @@ public:
                 SDL_TEXTUREACCESS_TARGET, width, height);
             if (!texture_) return false;
             SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE);
+            filter_mode_applied_ = false;
         }
         // PE64 1400B0E77: mode0 uses D3DTEXF_LINEAR; mode2 POINT.
         // Shader-dependent modes1/3/4 remain outside this host mapping.
         if ((filter_mode == 0 || filter_mode == 2) &&
-            SDL_SetTextureScaleMode(texture_, filter_mode == 0
+            (!filter_mode_applied_ || filter_mode_ != filter_mode)) {
+            if (SDL_SetTextureScaleMode(texture_, filter_mode == 0
                 ? SDL_ScaleModeLinear : SDL_ScaleModeNearest) != 0) return false;
+            filter_mode_ = filter_mode;
+            filter_mode_applied_ = true;
+        }
         return SDL_SetRenderTarget(renderer, texture_) == 0;
     }
 
@@ -84,5 +112,10 @@ private:
     SDL_Texture* texture_ = nullptr;
     SDL_Renderer* renderer_ = nullptr;
     int width_ = 0, height_ = 0;
+    uint32_t filter_mode_ = 2;
+    bool filter_mode_applied_ = false;
+    bool frame_valid_ = false;
+    uint64_t frame_generation_ = 0;
+    int frame_shake_x_ = 0, frame_shake_y_ = 0;
 };
 } // namespace bgiplayer
