@@ -304,21 +304,26 @@ void render_vm_content(SDL_Renderer* renderer, const VM& vm,
                 }
         }
         if (processor.basic_layout) {
-            for (const auto& group :
-                 processor.basic_layout->groups) {
+            for (std::size_t group_index = 0;
+                 group_index < processor.basic_layout->groups.size();
+                 ++group_index) {
+                const auto& group = processor.basic_layout->groups[group_index];
                 for (std::size_t icon_index = 0;
                      icon_index < group.icons.size(); ++icon_index) {
                     const auto& icon = group.icons[icon_index];
                     if (icon.words[0] == 0) {
                         continue;
                     }
-                    uint32_t bitmap = icon.words[3];
-                    if (icon_index == group.words[2] &&
-                        static_cast<int32_t>(icon.words[4]) != -1) {
-                        bitmap = icon.words[4];
+                    const bool hovered = processor.hovered_icon &&
+                        (*processor.hovered_icon >> 16U) == group_index &&
+                        (*processor.hovered_icon & 0xFFFFU) == icon_index;
+                    const int32_t bitmap =
+                        vm.basic_icon_bitmap(group, icon_index, hovered, true);
+                    if (bitmap < 0) {
+                        continue;
                     }
                     draw_bitmap(
-                        bitmap,
+                        static_cast<uint32_t>(bitmap),
                         window_x + icon.render_x,
                         window_y + icon.render_y,
                         nullptr, window_alpha);

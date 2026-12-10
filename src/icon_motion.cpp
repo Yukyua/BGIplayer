@@ -56,7 +56,7 @@ void VM::set_icon_motion_transform(IconInputProcessor& processor,IconInputIconRe
  icon.render_x=static_cast<int32_t>(uint32_t(x)+icon.words[4]);
  icon.render_y=static_cast<int32_t>(uint32_t(y)+icon.words[5]);
  icon.render_depth=static_cast<uint32_t>(z);icon.render_effect=effect;
- refresh_icon_input_regions(processor.id);display_dirty_=true;
+ refresh_icon_input_regions(processor.id);mark_window_composite_dirty(processor.window);display_dirty_=true;
 }
 bool VM::transition_icon_motion(IconInputProcessor& processor,uint32_t group,uint32_t index,uint32_t flag,uint32_t delay,uint64_t now) {
  if(group>=processor.layout.groups.size() || index>=processor.layout.groups[group].icons.size())return false;
@@ -76,7 +76,7 @@ bool VM::transition_icon_motion(IconInputProcessor& processor,uint32_t group,uin
      else {m.state=3;m.started=now*2-m.duration-m.started;}
    } else if(m.state==3 && m.delay)m.delay=delay;
  }
- refresh_icon_input_regions(processor.id);return true;
+ refresh_icon_input_regions(processor.id);mark_window_composite_dirty(processor.window);return true;
 }
 void VM::advance_icon_motions(IconInputProcessor& processor,uint64_t now) {
  for(auto& [key,m]:processor.motions) {
@@ -106,7 +106,7 @@ void VM::advance_icon_motions(IconInputProcessor& processor,uint64_t now) {
      auto& icon=processor.layout.groups[m.group].icons[m.icon];
      const auto rounded=[](uint32_t v){return static_cast<int32_t>(v+0x8000U)>>16;};
      set_icon_motion_transform(processor,icon,rounded(position[0]),rounded(position[1]),rounded(position[2]),effect);
-     if(elapsed==m.duration) {m.state=m.state==2?1U:0U;m.started=0;if(m.state==1)icon.runtime_enabled=1;refresh_icon_input_regions(processor.id);}
+     if(elapsed==m.duration) {m.state=m.state==2?1U:0U;m.started=0;if(m.state==1)icon.runtime_enabled=1;refresh_icon_input_regions(processor.id);mark_window_composite_dirty(processor.window);}
    }
  }
 }

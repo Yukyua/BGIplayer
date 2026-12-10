@@ -284,6 +284,7 @@ std::shared_ptr<GpuPixelStorage> compose_host_resident_layers(std::span<const La
     // The ordinary ordered-layer batch is already admitted at any area.
     // Keep its resident equivalent on GPU rather than read back small windows.
     if(!destination || !choose_gpu(0,0))return {};
+    if(layers.empty())return destination;
     bool memo=layers.size()>=2 && layers.size()<=256;
     std::vector<std::shared_ptr<GpuPixelStorage>> inputs;
     std::vector<uint64_t> arguments;
@@ -358,13 +359,14 @@ std::vector<std::shared_ptr<GpuPixelStorage>> store_host_pixel_storage_batch(std
 }
 
 bool valid_resident_affine(const AffinePixels& p,const std::shared_ptr<GpuPixelStorage>& destination) {
-    const auto valid=[](size_t bytes,uint32_t width,uint32_t height,uint32_t stride) {
-        return width && height && width<=32767 && height<=32767 && stride%4==0 &&
-            stride>=uint64_t(width)*4 && bytes<=UINT32_MAX && uint64_t(stride)*height<=bytes;
+    const auto valid=[](size_t bytes,uint32_t byte_offset,uint32_t width,uint32_t height,uint32_t stride) {
+        return width && height && width<=32767 && height<=32767 && stride%4==0 && byte_offset%4==0 &&
+            stride>=uint64_t(width)*4 && bytes<=UINT32_MAX &&
+            uint64_t(byte_offset)+uint64_t(height-1)*stride+uint64_t(width)*4<=bytes;
     };
     return destination && p.source_storage && p.destination.empty() && p.source.empty() && p.parameter<=256 &&
-        valid(destination->size(),p.destination_width,p.destination_height,p.destination_stride) &&
-        valid(p.source_storage->size(),p.source_width,p.source_height,p.source_stride);
+        valid(destination->size(),p.destination_byte_offset,p.destination_width,p.destination_height,p.destination_stride) &&
+        valid(p.source_storage->size(),0,p.source_width,p.source_height,p.source_stride);
 }
 bool valid_resident_effector_blur(const EffectorBlurPixels& p,const std::shared_ptr<GpuPixelStorage>& destination) {
     const auto valid=[](const GlyphBitmapView& v,size_t bytes) {
@@ -382,10 +384,10 @@ std::shared_ptr<GpuPixelStorage> compose_host_resident_affine(const AffinePixels
     if(!fast_rendering_enabled() || !choose_gpu(pixels,p.filtered?256U*256U:512U*512U) ||
             !valid_resident_affine(p,destination))return {};
     const std::array inputs{p.source_storage,destination};
-    const std::array<uint64_t,15> arguments{p.destination_width,p.destination_height,p.destination_stride,
+    const std::array<uint64_t,16> arguments{p.destination_width,p.destination_height,p.destination_stride,
         p.source_width,p.source_height,p.source_stride,uint32_t(p.matrix[0]),uint32_t(p.matrix[1]),
         uint32_t(p.matrix[2]),uint32_t(p.matrix[3]),uint32_t(p.matrix[4]),uint32_t(p.matrix[5]),
-        p.parameter,p.filtered,p.blend_alpha};
+        p.parameter,p.filtered,p.blend_alpha,p.destination_byte_offset};
     if(auto cached=find_gpu_pixel_cache("resident_affine/v1",inputs,arguments))return cached;
     const auto start=debug_enabled()?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
     auto result=backend(true).resident_affine(p,std::move(destination));

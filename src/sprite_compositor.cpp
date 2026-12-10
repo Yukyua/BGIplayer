@@ -16,6 +16,17 @@
 
 namespace bgiplayer {
 
+namespace {
+struct DirectAffineClip {
+    uint32_t target_bitmap = 0;
+    uint32_t byte_offset = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool used = false;
+};
+thread_local DirectAffineClip* active_direct_affine_clip = nullptr;
+}  // namespace
+
 bool VM::compose_single_bitmap_sprite_at(uint32_t destination, uint32_t handle,
                                          int32_t x, int32_t y) {
     const auto found = sprites_.find(handle);
@@ -238,6 +249,8 @@ bool VM::compose_single_bitmap_sprite_at(uint32_t destination, uint32_t handle,
         // Failed/exact-policy admission falls through to the existing sampler
         // and materializes a const CPU view only if that path needs it.
         bool resident_affine=false;
+        const bool direct_clipped = active_direct_affine_clip != nullptr &&
+            active_direct_affine_clip->target_bitmap == destination;
         if(!retain_cpu_pixel_copies() && !terminal_add_sub && sx>0U && sy>0U &&
                 source.stride<=32764U && out.stride<=2147483647U &&
                 out.pixels.offload() && source.pixels.offload()) {
@@ -252,13 +265,18 @@ bool VM::compose_single_bitmap_sprite_at(uint32_t destination, uint32_t handle,
             const auto matrix=inverse_sprite_affine_q16(
                 position_q16(x,0x2F4U,0x2BCU),position_q16(y,0x2F8U,0x2C0U),origin_x,origin_y,angle,sx,sy);
             if(matrix) {
-                if(auto result=compose_host_resident_affine({{},out.width,out.height,out.stride,
+                const uint32_t dst_w = direct_clipped ? active_direct_affine_clip->width : out.width;
+                const uint32_t dst_h = direct_clipped ? active_direct_affine_clip->height : out.height;
+                const uint32_t dst_off = direct_clipped ? active_direct_affine_clip->byte_offset : 0U;
+                if(auto result=compose_host_resident_affine({{},dst_w,dst_h,out.stride,
                         {},source.width,source.height,source.stride,*matrix,parameter,
-                        object_raw_field(handle,0x298U)!=0U,true,source.pixels.gpu_storage()},out.pixels.gpu_storage())) {
+                        object_raw_field(handle,0x298U)!=0U,true,source.pixels.gpu_storage(),dst_off},out.pixels.gpu_storage())) {
                     out.pixels.replace_gpu_storage(std::move(result));resident_affine=true;
+                    if(direct_clipped) active_direct_affine_clip->used = true;
                 }
             }
         }
+        if(direct_clipped && !resident_affine) return false;
         if(!resident_affine && !terminal_add_sub && sx>0U && sy>0U &&
                 source.stride<=32764U && out.stride<=2147483647U && source.pixels.gpu_storage()) {
             const auto matrix=inverse_sprite_affine_q16(
@@ -512,6 +530,132 @@ bool VM::execute_display_callback(const DisplayBitmapDraw& callback,
     // cropped descriptors read only their rows and publish a local patch.
     const bool full_view=base==0 && width==target->second.width && height==target->second.height &&
         target_stride==view.stride;
+    // Fast-path for sprites/windows whose callback clip equals their exact
+    // intersection with the full GPU-resident target canvas: compose directly
+    // into callback.bitmap at (draw_x, draw_y) so multiple layers chain into
+    // one DeferredLayerChain instead of triggering per-callback
+    // crop_host_pixel_storage + PixelPatch flatten round-trips.
+    if (!full_view && !retain_cpu_pixel_copies() && !filter_rgb555 &&
+        icon_record == nullptr &&
+        target->second.format == 1U && pixel_size == 4U &&
+        callback.display_object != main_background_handle &&
+        !filter_states_.contains(callback.display_object) &&
+        !effector_effects_.contains(callback.display_object)) {
+        const int64_t draw_x = static_cast<int64_t>(callback.source_left) - callback.destination_left;
+        const int64_t draw_y = static_cast<int64_t>(callback.source_top) - callback.destination_top;
+        const auto matches_full_target_clip = [&](uint32_t src_w, uint32_t src_h) {
+            if (src_w == 0U || src_h == 0U) return false;
+            const int64_t clip_left = std::max<int64_t>(0, draw_x);
+            const int64_t clip_top = std::max<int64_t>(0, draw_y);
+            const int64_t clip_right = std::min<int64_t>(
+                static_cast<int64_t>(target->second.width) - 1, draw_x + static_cast<int64_t>(src_w) - 1);
+            const int64_t clip_bottom = std::min<int64_t>(
+                static_cast<int64_t>(target->second.height) - 1, draw_y + static_cast<int64_t>(src_h) - 1);
+            return callback.source_left == clip_left && callback.source_top == clip_top &&
+                   callback.source_right == clip_right && callback.source_bottom == clip_bottom &&
+                   draw_x >= INT32_MIN && draw_x <= INT32_MAX &&
+                   draw_y >= INT32_MIN && draw_y <= INT32_MAX;
+        };
+        bool direct_sprite = false;
+        bool direct_scaled_sprite = false;
+        bool direct_window = false;
+        if (const auto sp = sprites_.find(callback.display_object);
+            sp != sprites_.end() && sp->second.configured &&
+            sprite_mask_configs_.count(callback.display_object) == 0) {
+            const uint32_t raw_mode = object_raw_field(callback.display_object, 0x144U);
+            const bool plain_raw0 = raw_mode == 0U &&
+                sprite_mode_configurations_.count(callback.display_object) == 0;
+            const bool plain_identity_mode5 = raw_mode == 5U &&
+                object_raw_field(callback.display_object, 0x164U) == 0xFFFFFFFFU &&
+                object_raw_field(callback.display_object, 0x2A4U) == 0U &&
+                object_raw_field(callback.display_object, 0x2B4U) == 0x10000U &&
+                object_raw_field(callback.display_object, 0x2B8U) == 0x10000U &&
+                object_raw_field(callback.display_object, 0x2BCU) == 0U &&
+                object_raw_field(callback.display_object, 0x2C0U) == 0U &&
+                (object_raw_field(callback.display_object, 0x318U) == 0U ||
+                 object_raw_field(callback.display_object, 0x320U) == 0U);
+            if (plain_raw0 || plain_identity_mode5) {
+                if (const auto src = graphics_surfaces_.find(sp->second.bitmap);
+                    src != graphics_surfaces_.end() &&
+                    matches_full_target_clip(src->second.width, src->second.height)) {
+                    direct_sprite = true;
+                }
+            } else if (fast_rendering_enabled() && base <= UINT32_MAX &&
+                       raw_mode == 5U &&
+                       object_raw_field(callback.display_object, 0x164U) == 0xFFFFFFFFU &&
+                       object_raw_field(callback.display_object, 0x2B4U) > 0U &&
+                       object_raw_field(callback.display_object, 0x2B8U) > 0U &&
+                       (object_raw_field(callback.display_object, 0x318U) == 0U ||
+                        object_raw_field(callback.display_object, 0x320U) == 0U)) {
+                const uint32_t blend_mode = object_raw_field(callback.display_object, 0xB0U);
+                if (blend_mode == 0U || blend_mode == 1U || blend_mode == 0x20U) {
+                    direct_scaled_sprite = true;
+                }
+            }
+        } else if (const auto win = window_objects_.find(callback.display_object);
+                   win != window_objects_.end() &&
+                   matches_full_target_clip(win->second.width, win->second.height)) {
+            direct_window = true;
+        }
+        if (direct_sprite || direct_scaled_sprite || direct_window) {
+            const std::size_t prev_blits = bitmap_blits_.size();
+            const bool prev_dirty = display_dirty_;
+            const bool trace_gpu = debug_trace(DebugTrace::Gpu);
+            const auto gpu_before = trace_gpu ? host_pixel_kernel_statistics() : HostPixelKernelStatistics{};
+            const auto failure_serial = display_failure_serial_;
+            bool ok = false;
+            bool fallback_to_cropped = false;
+            if (direct_scaled_sprite) {
+                DirectAffineClip clip{callback.bitmap, static_cast<uint32_t>(base), width, height, false};
+                active_direct_affine_clip = &clip;
+                try {
+                    const int32_t local_x = static_cast<int32_t>(0U - static_cast<uint32_t>(callback.destination_left));
+                    const int32_t local_y = static_cast<int32_t>(0U - static_cast<uint32_t>(callback.destination_top));
+                    ok = compose_single_bitmap_sprite_at(
+                        callback.bitmap, callback.display_object, local_x, local_y);
+                } catch (...) {
+                    active_direct_affine_clip = nullptr;
+                    throw;
+                }
+                active_direct_affine_clip = nullptr;
+                if (!ok && !clip.used && display_failure_serial_ == failure_serial) {
+                    fallback_to_cropped = true;
+                }
+            } else {
+                ok = direct_sprite
+                    ? compose_single_bitmap_sprite_at(
+                          callback.bitmap, callback.display_object,
+                          static_cast<int32_t>(draw_x), static_cast<int32_t>(draw_y))
+                    : compose_window_at(
+                          callback.bitmap, callback.display_object,
+                          static_cast<int32_t>(draw_x), static_cast<int32_t>(draw_y));
+            }
+            if (!fallback_to_cropped) {
+                if (trace_gpu) {
+                    const auto gpu_after = host_pixel_kernel_statistics();
+                    std::cout << "GPU_CALLBACK object=" << callback.display_object
+                              << " width=" << width << " height=" << height
+                              << " success=" << ok
+                              << " dispatches=" << (gpu_after.gpu_dispatches - gpu_before.gpu_dispatches)
+                              << " cpu_kernels=" << (gpu_after.cpu_calls - gpu_before.cpu_calls) << '\n';
+                }
+                if (trace_frame_cost) {
+                    std::cout << "GPU_CALLBACK_COST object=" << callback.display_object
+                              << " width=" << width << " height=" << height
+                              << " total_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - callback_start).count()
+                              << " success=" << ok << '\n';
+                }
+                if (!ok && display_failure_serial_ == failure_serial)
+                    fail("display object callback failed");
+                bitmap_blits_.resize(prev_blits);
+                display_dirty_ = prev_dirty;
+                return ok;
+            }
+            bitmap_blits_.resize(prev_blits);
+            display_dirty_ = prev_dirty;
+        }
+    }
     auto original_owner=target->second.pixels.gpu_storage();
     if(!full_view && !retain_cpu_pixel_copies() && original_owner && !original_owner->fast_ranges()) {
         if(auto concrete=original_owner->concrete_storage(); concrete && concrete->fast_ranges()) {

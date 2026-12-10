@@ -1314,6 +1314,8 @@ template<class A> static void fields(A& a, bgiplayer::VM& v) {
     a(v.input_query_tables_);
     a(v.last_input_query_name_);
     a(v.input_descriptor_retrigger_);
+    a(v.input_descriptor_press_counts_);
+    a(v.input_descriptor_repeat_deadline_);
     a(v.input_descriptor_state_);
     a(v.input_descriptor_event_values_);
     a(v.input_descriptor_active_);
@@ -1736,6 +1738,8 @@ static void transfer(bgiplayer::VM& dst, bgiplayer::VM& src) {
     move_value(dst.input_query_tables_, src.input_query_tables_);
     move_value(dst.last_input_query_name_, src.last_input_query_name_);
     move_value(dst.input_descriptor_retrigger_, src.input_descriptor_retrigger_);
+    move_value(dst.input_descriptor_press_counts_, src.input_descriptor_press_counts_);
+    move_value(dst.input_descriptor_repeat_deadline_, src.input_descriptor_repeat_deadline_);
     move_value(dst.input_descriptor_state_, src.input_descriptor_state_);
     move_value(dst.input_descriptor_event_values_, src.input_descriptor_event_values_);
     move_value(dst.input_descriptor_active_, src.input_descriptor_active_);
@@ -3509,6 +3513,8 @@ template<class A> static void fields(A& a, bgiplayer::VM::PointerMotionState& v)
     a(v.start_y);
     a(v.delta_x);
     a(v.delta_y);
+    a(v.current_x);
+    a(v.current_y);
     a(v.curve);
     a(v.frame_index);
     a(v.frame_count);
@@ -3524,6 +3530,8 @@ static void transfer(bgiplayer::VM::PointerMotionState& dst, bgiplayer::VM::Poin
     move_value(dst.start_y, src.start_y);
     move_value(dst.delta_x, src.delta_x);
     move_value(dst.delta_y, src.delta_y);
+    move_value(dst.current_x, src.current_x);
+    move_value(dst.current_y, src.current_y);
     move_value(dst.curve, src.curve);
     move_value(dst.frame_index, src.frame_index);
     move_value(dst.frame_count, src.frame_count);
@@ -4162,6 +4170,7 @@ template<class A> static void fields(A& a, bgiplayer::VM::WindowObject& v) {
     a(v.overlay_plane);
     a(v.text_saved_plane);
     a(v.composite_plane);
+    a(v.composite_dirty);
 }
 static void transfer(bgiplayer::VM::WindowObject& dst, bgiplayer::VM::WindowObject& src) {
     move_value(dst.width, src.width);
@@ -4211,6 +4220,7 @@ static void transfer(bgiplayer::VM::WindowObject& dst, bgiplayer::VM::WindowObje
     move_value(dst.overlay_plane, src.overlay_plane);
     move_value(dst.text_saved_plane, src.text_saved_plane);
     move_value(dst.composite_plane, src.composite_plane);
+    move_value(dst.composite_dirty, src.composite_dirty);
 }
 template<class A> static void fields(A& a, bgiplayer::VM::WindowWorkArea& v) {
     a(v.left);

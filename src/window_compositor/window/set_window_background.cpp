@@ -52,6 +52,7 @@ uint32_t VM::set_window_background(uint32_t handle, int32_t bitmap) {
     window.background_active = bitmap != -1;
     window.field_16c = bitmap != -1 ? 1U : 0U;
     window.background_fill_color = 0;
+    window.composite_dirty = true;
     display_dirty_ = true;
     return 0;
 }

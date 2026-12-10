@@ -12,6 +12,7 @@ bool VM::set_window_image_layer(uint32_t window, uint32_t index, uint32_t bitmap
         return false;
     }
     object->second.image_layers[index].image = source->second;
+    object->second.composite_dirty = true;
     display_dirty_ = true;
     return true;
 }

@@ -14,6 +14,7 @@ bool VM::set_window_image_layer_position(uint32_t window, uint32_t index,
     layer.x = x;
     layer.y = y;
     layer.level = level;
+    object->second.composite_dirty = true;
     display_dirty_ = true;
     return true;
 }

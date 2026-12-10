@@ -10,6 +10,7 @@ bool VM::set_window_overlay_level(uint32_t window, uint32_t level) {
         return false;
     }
     object->second.overlay_level = level;
+    object->second.composite_dirty = true;
     return true;
 }
 }  // namespace bgiplayer

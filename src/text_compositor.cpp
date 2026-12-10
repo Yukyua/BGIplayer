@@ -626,6 +626,7 @@ uint32_t VM::draw_direct_text(uint8_t family, uint8_t subopcode,
         for (auto& layer : object->second.image_layers) layer.enabled = 0;
         object->second.text_cursor_x_390 = layout.layout->cursor_x;
         object->second.text_cursor_y_394 = layout.layout->cursor_y;
+        object->second.composite_dirty = true;
         cleanup();
     } catch (...) {
         cleanup();
@@ -931,6 +932,7 @@ uint32_t VM::configure_rich_text_procedure(uint8_t family,uint8_t subopcode,
     if(setting(0x80000006U,0)!=0)target.text_saved_plane=target.overlay_plane;
     target.field_18c=1;target.overlay_level=0;
     for(auto& layer:target.image_layers)layer.enabled=0;
+    target.composite_dirty=true;
     target.text_cursor_x_390=state.layout.cursor_x;target.text_cursor_y_394=state.layout.cursor_y;
     rich_text_procedure_states_.push_back(std::move(state));
     const std::size_t index=rich_text_procedure_states_.size()-1U;
@@ -979,6 +981,7 @@ uint32_t VM::configure_text_display_procedure(
     auto& target=object->second;
     target.overlay_level=0;target.field_18c=1;
     for(auto& layer:target.image_layers)layer.enabled=0;
+    target.composite_dirty=true;
     const std::size_t index=rich_text_procedure_states_.size()-1U;
     arm_input_capture(rich_text_procedure_states_[index].input_key);
     (void)poll_input_capture(rich_text_procedure_states_[index].input_key);
@@ -1104,10 +1107,12 @@ WaitProcedureResult VM::advance_rich_text_procedure_body(std::size_t index) {
                 (void)set_window_text_direction(state.window,target.text_boundary_mode_398);
                 state.icon_frame=0;
                 state.auto_finished=true;
+                target.composite_dirty=true;
                 display_dirty_=true;
             }else{
                 ++state.icon_frame;
                 target.overlay_level=state.icon_frame*256U/state.clock_origin;
+                target.composite_dirty=true;
                 display_dirty_=true;
             }
             now=static_cast<uint32_t>(monotonic_ms());
@@ -1128,7 +1133,7 @@ WaitProcedureResult VM::advance_rich_text_procedure_body(std::size_t index) {
         auto object=window_objects_.find(state.window);
         if(object==window_objects_.end())throw BpFault("rich text window released during click wait");
         auto& target=object->second;
-        const auto finish=[&](){target.image_layers[0].enabled=0;state.complete=true;disarm_input_capture(state.input_key);display_dirty_=true;
+        const auto finish=[&](){target.image_layers[0].enabled=0;target.composite_dirty=true;state.complete=true;disarm_input_capture(state.input_key);display_dirty_=true;
             if(trace_text_timing)std::cout<<"RICH_TEXT_FINISH mono="<<monotonic_ms()
                 <<" index="<<index<<" input_force="<<state.input_force<<" post="<<state.post_display_wait<<'\n';
             return WaitProcedureResult{1,{state.input_force}};};
@@ -1176,6 +1181,7 @@ WaitProcedureResult VM::advance_rich_text_procedure_body(std::size_t index) {
                 }
             }
             state.wait_due_ms+=grp0_render_global_529be0_;
+            target.composite_dirty=true;
             display_dirty_=true;
             if(graphics_first_532810_!=0 && static_cast<uint32_t>(now)>=state.auto_deadline_ms)state.auto_finished=true;
             return {0,{}};
@@ -1217,6 +1223,7 @@ WaitProcedureResult VM::advance_rich_text_procedure_body(std::size_t index) {
                 throw BpFault("rich text node bitmap operation unsupported");
         }
         target.overlay_plane=std::move(graphics_surfaces_.at(destination).pixels);
+        target.composite_dirty=true;
     } catch(...) {
         graphics_surfaces_.erase(destination);graphics_surfaces_.erase(source);bitmap_blits_.resize(blits);throw;
     }

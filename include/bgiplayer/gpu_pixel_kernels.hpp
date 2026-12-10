@@ -38,6 +38,8 @@ struct AffinePixels {
     bool blend_alpha=true;
     // Immutable uploaded source; when present, source must be empty.
     std::shared_ptr<GpuPixelStorage> source_storage{};
+    // Optional destination byte offset for direct clipped resident dispatch.
+    uint32_t destination_byte_offset=0;
 };
 // Pre-clipped original mask blend. Factor -1 copies BGRA, zero skips;
 // positive factors blend RGB with an arithmetic shift of7 or12.

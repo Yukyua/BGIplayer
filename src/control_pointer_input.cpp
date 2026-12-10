@@ -35,6 +35,7 @@ bool VM::control_pointer_button(int32_t x, int32_t y, bool down) {
         // 1400C6400; the knob's virtual rectangle/mask delegates to its target.
         register_display_object_region(control->target, priority);
         if (!input_region_hit_at(priority, x, y)) continue;
+        (void)input_descriptor_result(1);
         const auto position = object_position(control->target);
         control->grab_x = control->field_150 && position ? x - position->first : 0;
         control->grab_y = control->field_150 && position ? y - position->second : 0;

@@ -15,22 +15,12 @@ NativeSignal sys0_query_input_table(VM& vm, Thread& thread) {
     }
     const std::string name =
         vm.memory().read_cstring(name_address, thread.base);
-    const auto found = vm.input_query_tables().find(name);
-    if (found == vm.input_query_tables().end()) {
-        thread.stack.push(1);
-        return NativeSignal::Continue;
+    uint32_t value = 0;
+    const uint32_t status = vm.query_flag(name, index, value);
+    if (status == 0) {
+        vm.memory().write_u32(output_address, thread.base, value);
     }
-    const std::size_t byte_index = index >> 3U;
-    if (byte_index >= found->second.size()) {
-        thread.stack.push(2);
-        return NativeSignal::Continue;
-    }
-    const uint8_t mask =
-        static_cast<uint8_t>(0x80U >> (index & 7U));
-    const uint32_t value =
-        (found->second[byte_index] & mask) != 0 ? 1U : 0U;
-    vm.memory().write_u32(output_address, thread.base, value);
-    thread.stack.push(0);
+    thread.stack.push(status);
     return NativeSignal::Continue;
 }
 }  // namespace

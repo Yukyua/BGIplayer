@@ -18,9 +18,22 @@ bool VM::compose_window_at(uint32_t destination, uint32_t window, int32_t x, int
         return fail("window has pending text whose pixel plane has not been executed");
     }
     const auto failure_serial = display_failure_serial_;
-    if (!recompose_window_basic_planes(window)) {
-        if (display_failure_serial_ != failure_serial) return false;
+    const auto found_window = window_objects_.find(window);
+    if (found_window == window_objects_.end()) {
         return fail("window basic-plane composition rejected a layer, command or pixel format");
+    }
+    const uint32_t expected_bpp = bitmap_bytes_per_pixel(found_window->second.plane_format);
+    const std::size_t expected_size =
+        static_cast<std::size_t>(found_window->second.width) *
+        found_window->second.height * expected_bpp;
+    // Original CDspObjWnd::Draw (00430040) blits the cached +0x154 composite
+    // plane directly without calling 00431990/004319C0 on every frame.
+    if (found_window->second.composite_dirty ||
+        found_window->second.composite_plane.size() != expected_size) {
+        if (!recompose_window_basic_planes(window)) {
+            if (display_failure_serial_ != failure_serial) return false;
+            return fail("window basic-plane composition rejected a layer, command or pixel format");
+        }
     }
     const auto& state = window_objects_.at(window);
     GraphicsSurface plane;

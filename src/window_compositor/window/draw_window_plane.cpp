@@ -107,7 +107,7 @@ bool VM::draw_window_plane(uint32_t window, int32_t x, int32_t y,
                         if(patch.offload()) {
                             const auto offset=(static_cast<size_t>(top)*state.width+static_cast<size_t>(left))*4;
                             if(auto output=patched_pixel_storage(owner,patch.gpu_storage(),offset,state.width*4,length,rows)) {
-                                owned.replace_gpu_storage(std::move(output));cleanup();return true;
+                                owned.replace_gpu_storage(std::move(output));state.composite_dirty=true;cleanup();return true;
                             }
                         }
                     }
@@ -139,6 +139,7 @@ bool VM::draw_window_plane(uint32_t window, int32_t x, int32_t y,
             } else {
                 owned = std::move(result.pixels);
             }
+            state.composite_dirty = true;
         }
         cleanup();
         return result;
@@ -179,7 +180,7 @@ bool VM::draw_static_window_icons_batch(uint32_t window,std::span<const WindowBi
     if(base.empty())base.assign(size_t(state.width)*state.height*4,0);
     if(!base.offload())return false;
     if(auto output=compose_host_resident_layers(layers,base.gpu_storage())) {
-        state.overlay_plane.replace_gpu_storage(std::move(output));return true;
+        state.overlay_plane.replace_gpu_storage(std::move(output));state.composite_dirty=true;return true;
     }
     return false;
 }

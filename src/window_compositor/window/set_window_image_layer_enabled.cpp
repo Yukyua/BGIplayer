@@ -10,6 +10,7 @@ bool VM::set_window_image_layer_enabled(uint32_t window, uint32_t index, uint32_
         return false;
     }
     object->second.image_layers[index].enabled = enabled;
+    object->second.composite_dirty = true;
     display_dirty_ = true;
     return true;
 }

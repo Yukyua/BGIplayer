@@ -753,7 +753,7 @@ std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_effector_transform(co
 ResidentTemporalResult GpuPixelKernels::resident_effector_temporal(const EffectorTemporalPixels&) {return {};}
 std::shared_ptr<GpuPixelStorage> GpuPixelKernels::resident_affine(
     const AffinePixels& p,std::shared_ptr<GpuPixelStorage> destination) {
- if(!available()||!valid_resident_affine(p,destination))return {};
+ if(!available()||p.destination_byte_offset||!valid_resident_affine(p,destination))return {};
  std::array<uint32_t,64> args{};
  args[0]=2;args[1]=p.destination_width;args[2]=p.destination_height;args[3]=p.destination_stride;
  args[4]=p.source_stride;args[10]=p.parameter;

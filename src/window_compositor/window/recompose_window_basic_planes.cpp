@@ -214,6 +214,7 @@ bool VM::recompose_window_basic_planes(uint32_t window) {
                         layers.push_back({{{},static_cast<uint32_t>(d0),output.stride,width,height,output.format,4},
                             {{},static_cast<uint32_t>(s0),source.stride,width,height,2,4},corrections,source.pixels.gpu_storage()});
                     }
+                    if(layers.empty())return true;
                     if(output.pixels.offload()) {
                         if(auto resident=compose_host_resident_layers(layers,output.pixels.gpu_storage())) {
                             output.pixels.replace_gpu_storage(std::move(resident));return true;
@@ -248,6 +249,7 @@ bool VM::recompose_window_basic_planes(uint32_t window) {
             }
         }
         state.composite_plane = std::move(graphics_surfaces_.at(target).pixels);
+        state.composite_dirty = false;
         for (WindowBitmapCommand* command : newly_executed) {
             command->plane_executed = true;
         }

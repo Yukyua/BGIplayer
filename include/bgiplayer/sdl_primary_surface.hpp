@@ -33,6 +33,12 @@ public:
         filter_mode_ = filter_mode;
     }
 
+    bool can_share_raw_display_frame(int width, int height) const {
+        return frame_valid_ && texture_ != nullptr &&
+            width_ == width && height_ == height &&
+            frame_shake_x_ == 0 && frame_shake_y_ == 0;
+    }
+
     void invalidate_frame() { frame_valid_ = false; }
 
     bool begin(SDL_Renderer* renderer, int width, int height, uint32_t filter_mode = 2) {

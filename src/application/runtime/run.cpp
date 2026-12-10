@@ -1763,8 +1763,10 @@ int run(const Options& options) {
                 }
                 received_input = true;
             }
+            (void)vm.advance_pointer_motion(static_cast<uint32_t>(monotonic_ms()));
             vm.advance_icon_input_animations(static_cast<uint32_t>(monotonic_ms()));
             vm.service_object_property_arrays();
+        vm.service_icon_keyboard_input();
             if (headless_release_at &&
                 now >= *headless_release_at) {
                 click_input.motion(SDL_GetTicks64(), headless_click_point.first,
@@ -2191,6 +2193,19 @@ int run(const Options& options) {
     });
     read_presented_primary=[&]() -> std::optional<VM::PrimarySurfaceSnapshot> {
         if(retain_cpu_pixel_copies())return last_presented_primary;
+        if(!debug_trace(DebugTrace::Display)) {
+            int width=0,height=0;
+            std::shared_ptr<GpuPixelStorage> owner;
+            if(display_texture.read_raw_storage(owner,width,height) &&
+               logical_primary.can_share_raw_display_frame(width,height)) {
+                VM::PrimarySurfaceSnapshot capture;
+                capture.width=static_cast<uint32_t>(width);
+                capture.height=static_cast<uint32_t>(height);
+                capture.format=vm.window_mode_flag();
+                capture.raw_bgra_storage=std::move(owner);
+                return capture;
+            }
+        }
         VM::PrimarySurfaceSnapshot capture;
         if(!logical_primary.read_pixels(capture.rgba,capture.width,capture.height))return std::nullopt;
         capture.format=vm.window_mode_flag();return capture;
@@ -2528,6 +2543,8 @@ int run(const Options& options) {
     const bool mobile_touch_enabled = host_window_platform() != HostWindowPlatform::Desktop;
     MobileTouchInput touch_input(std::max(4, int(vm.window_height(0) / 60U)));
     bool touch_pointer_active = false;
+    std::optional<std::pair<int, int>> last_window_mouse;
+    bool programmatic_pointer_active = false;
     SdlKeyboardInput keyboard_input;
     keyboard_input.set_layout(host_keyboard_layout());
     auto text_edit_bridge = make_host_text_edit_bridge(
@@ -2696,11 +2713,12 @@ int run(const Options& options) {
                 } else if (descriptor != 0) {
                     const bool down =
                         event.type == SDL_MOUSEBUTTONDOWN;
-                    vm.set_input_descriptor(
+                    vm.set_input_descriptor_raw_state(
                         descriptor, down ? 0x8000U : 0U);
                     if (down) {
-                        vm.queue_input_descriptor_event(descriptor, 1);
-                        vm.enqueue_system_event_record(3, descriptor);
+                        vm.notify_mouse_button_down(descriptor);
+                    } else {
+                        vm.notify_keyboard_key_up(descriptor);
                     }
                 }
             }
@@ -2728,14 +2746,16 @@ int run(const Options& options) {
                     static_cast<int32_t>(logical_x),
                     static_cast<int32_t>(logical_y),
                     event.type == SDL_MOUSEBUTTONDOWN);
-                vm.queue_icon_input_at(
-                    static_cast<int32_t>(logical_x),
-                    static_cast<int32_t>(logical_y),
-                    event.type == SDL_MOUSEBUTTONDOWN);
             }
             if (event.type == SDL_MOUSEMOTION) {
                 const int32_t logical_x = event.motion.x;
                 const int32_t logical_y = event.motion.y;
+                if (programmatic_pointer_active) {
+                    const auto [px, py] = vm.pointer_position();
+                    if (std::abs(logical_x - px) > 1 || std::abs(logical_y - py) > 1) {
+                        programmatic_pointer_active = false;
+                    }
+                }
                 click_input.motion(SDL_GetTicks64(), logical_x, logical_y, ClickSource::Mouse);
             }
         }
@@ -2787,12 +2807,18 @@ int run(const Options& options) {
         int pointer_window_x = 0;
         int pointer_window_y = 0;
         SDL_GetMouseState(&pointer_window_x, &pointer_window_y);
+        const std::pair<int, int> sampled_window_mouse{pointer_window_x, pointer_window_y};
+        if (last_window_mouse && *last_window_mouse != sampled_window_mouse) {
+            programmatic_pointer_active = false;
+        }
+        last_window_mouse = sampled_window_mouse;
         float pointer_x = 0.0F;
         float pointer_y = 0.0F;
         SDL_RenderWindowToLogical(
             renderer.get(), pointer_window_x, pointer_window_y,
             &pointer_x, &pointer_y);
-        if (!click_input.replaying() && !click_release_at && !touch_pointer_active)
+        if (!click_input.replaying() && !click_release_at &&
+            !touch_pointer_active && !programmatic_pointer_active)
             click_input.position(SDL_GetTicks64(), static_cast<int32_t>(pointer_x),
                                  static_cast<int32_t>(pointer_y), ClickSource::Mouse);
         received_input = click_input.replay_due(SDL_GetTicks64()) || received_input;
@@ -2889,8 +2915,40 @@ int run(const Options& options) {
                 std::cout << '\n';
             }
         }
+        {
+            const uint32_t win_flags = SDL_GetWindowFlags(window.get());
+            const bool window_active =
+                (win_flags & (SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MINIMIZED)) ==
+                SDL_WINDOW_INPUT_FOCUS;
+            int win_w = 0, win_h = 0, log_w = 0, log_h = 0;
+            SDL_GetWindowSize(window.get(), &win_w, &win_h);
+            SDL_RenderGetLogicalSize(renderer.get(), &log_w, &log_h);
+            const int32_t tol_x = (win_w > 0 && log_w > 0)
+                ? std::max<int32_t>(1, (log_w + win_w - 1) / win_w) : 1;
+            const int32_t tol_y = (win_h > 0 && log_h > 0)
+                ? std::max<int32_t>(1, (log_h + win_h - 1) / win_h) : 1;
+            if (const auto moved = vm.advance_pointer_motion(
+                    static_cast<uint32_t>(monotonic_ms()),
+                    window_active, tol_x, tol_y)) {
+                programmatic_pointer_active = true;
+                received_input = true;
+                if (!click_input.replaying() && window_active) {
+                    int warp_x = 0, warp_y = 0;
+                    SDL_RenderLogicalToWindow(
+                        renderer.get(),
+                        static_cast<float>(moved->first),
+                        static_cast<float>(moved->second),
+                        &warp_x, &warp_y);
+                    SDL_WarpMouseInWindow(window.get(), warp_x, warp_y);
+                    int post_x = 0, post_y = 0;
+                    SDL_GetMouseState(&post_x, &post_y);
+                    last_window_mouse = std::pair<int, int>{post_x, post_y};
+                }
+            }
+        }
         vm.advance_icon_input_animations(static_cast<uint32_t>(monotonic_ms()));
         vm.service_object_property_arrays();
+        vm.service_icon_keyboard_input();
         if (click_release_at &&
             SDL_GetTicks() >= *click_release_at) {
             click_input.motion(SDL_GetTicks64(), click_point.first, click_point.second, ClickSource::Injected);

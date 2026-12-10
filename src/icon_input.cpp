@@ -130,7 +130,43 @@ bool VM::queue_icon_input_at(int32_t x, int32_t y, bool pressed) {
         refresh_basic_icon_input_regions(id);
     }
     update_extended_icon_hover_at(x, y);
+    update_basic_icon_hover_at(x, y);
+    bool consumed_pointer_press = false;
     for (auto& [id, processor] : icon_input_processors_) {
+        if (pressed && !consumed_pointer_press) {
+            const bool configured = processor.mode == 0
+                ? bool(processor.basic_layout)
+                : !processor.layout.groups.empty();
+            const bool active = processor.mode != 0 || processor.state[0] != 0;
+            if (configured && active) {
+                const uint32_t key = icon_input_window_key(processor);
+                bool blocked_by_capture = false;
+                for (const auto& [owner, priority] : icon_input_capture_owners_) {
+                    (void)owner;
+                    if (priority > key) {
+                        blocked_by_capture = true;
+                        break;
+                    }
+                }
+                if (!blocked_by_capture) {
+                    const uint32_t modal = processor.mode == 0
+                        ? processor.basic_layout->words[3] : processor.layout.words[3];
+                    const uint32_t parent_region = processor.mode == 0
+                        ? processor.basic_layout->words[4] : processor.layout.words[4];
+                    // Original 004500D0 polls 004796D0 for the child key
+                    // (window_key + 0x8000) and, when modal or parent_region
+                    // is set, for window_key. A matching region consumes
+                    // descriptor 1 via 00479300 so lower text capture cannot
+                    // later observe a stale press after the cursor leaves.
+                    if (input_region_hit_at(key + 0x8000U, x, y) ||
+                        ((modal != 0U || parent_region != 0U) &&
+                         input_region_hit_at(key, x, y))) {
+                        (void)input_descriptor_result(1);
+                        consumed_pointer_press = true;
+                    }
+                }
+            }
+        }
         if (pressed && (generated || !icon_input_priority_hit(processor, x, y))) continue;
         if (pressed && processor.mode == 0 && processor.state[0] == 0) {
             continue;
@@ -156,6 +192,7 @@ bool VM::queue_icon_input_at(int32_t x, int32_t y, bool pressed) {
             }
             if (processor.pressed_icon) {
                 processor.pressed_icon.reset();
+                if (processor.mode != 0) mark_window_composite_dirty(processor.window);
                 generated = true;
             }
             // Mouse-up is not a 10000006(state=0) action. The original only
@@ -176,6 +213,7 @@ bool VM::queue_icon_input_at(int32_t x, int32_t y, bool pressed) {
             // accept the same action again.
             if (icon.words[13] != 0 && group.words[3] == *best_icon) continue;
             processor.pressed_icon = packed;
+            mark_window_composite_dirty(processor.window);
             if ((group.words[15] & 2U) != 0 || (icon.words[48] & 0x20U) != 0)
                 processor.pending_icon = packed;
             else accept_extended_icon_input(processor, packed, x, y);
@@ -202,13 +240,16 @@ bool VM::queue_icon_input_at(int32_t x, int32_t y, bool pressed) {
                     if (candidate.words[0] == 0) {
                         continue;
                     }
-                    uint32_t bitmap = candidate.words[3];
-                    if (icon == record.words[2] &&
-                        static_cast<int32_t>(candidate.words[4]) !=
-                            -1) {
-                        bitmap = candidate.words[4];
+                    const bool hovered = processor.hovered_icon &&
+                        (*processor.hovered_icon >> 16U) == group &&
+                        (*processor.hovered_icon & 0xFFFFU) == icon;
+                    const int32_t raw_bitmap =
+                        basic_icon_bitmap(record, icon, hovered, true);
+                    if (raw_bitmap < 0) {
+                        continue;
                     }
-                    auto surface = graphics_surfaces_.find(bitmap);
+                    auto surface = graphics_surfaces_.find(
+                        static_cast<uint32_t>(raw_bitmap));
                     if (surface == graphics_surfaces_.end()) {
                         continue;
                     }
@@ -299,6 +340,532 @@ void VM::accept_extended_icon_input(IconInputProcessor& processor, uint32_t pack
     if (processor.layout.words[7] != 0) {
         const std::array<uint32_t, 3> select{0x10000002U, group, index};
         (void)dispatch_icon_input_property_array(processor, select);
+    }
+}
+
+namespace {
+// Original PE32 00479A50: map a descriptor VK back to its polled-mask bit.
+uint32_t icon_polled_mask_has_vk(uint32_t mask, uint32_t vk) {
+    switch (vk) {
+        case 1U: return (mask >> 0U) & 1U;
+        case 2U: return (mask >> 1U) & 1U;
+        case 4U: return (mask >> 2U) & 1U;
+        case 5U: return (mask >> 4U) & 1U;
+        case 6U: return (mask >> 5U) & 1U;
+        case 14U: return (mask >> 6U) & 1U;
+        case 15U: return (mask >> 7U) & 1U;
+        case 0xC1U: return (mask >> 8U) & 1U;
+        case 0xC2U: return (mask >> 9U) & 1U;
+        case 38U: return (mask >> 12U) & 1U;
+        case 40U: return (mask >> 13U) & 1U;
+        case 37U: return (mask >> 14U) & 1U;
+        case 39U: return (mask >> 15U) & 1U;
+        case 49U: case 97U: return (mask >> 16U) & 1U;
+        case 50U: case 98U: return (mask >> 17U) & 1U;
+        case 51U: case 99U: return (mask >> 18U) & 1U;
+        case 52U: case 100U: return (mask >> 19U) & 1U;
+        case 53U: case 101U: return (mask >> 20U) & 1U;
+        case 54U: case 102U: return (mask >> 21U) & 1U;
+        case 55U: case 103U: return (mask >> 22U) & 1U;
+        case 56U: case 104U: return (mask >> 23U) & 1U;
+        case 57U: case 105U: return (mask >> 24U) & 1U;
+        case 48U: case 96U: return (mask >> 25U) & 1U;
+        case 9U: return (mask >> 30U) & 1U;
+        default: return 0U;
+    }
+}
+} // namespace
+
+void VM::service_icon_keyboard_input() {
+    // Original 004500D0 + 004501A0 + 00451A50 + 00479A50:
+    // Modal icon processors with active(state[0]) != 0 and enabled(value_88) != 0
+    // poll mapped keyboard action classes via 004501A0's 8-mode table (words[6] & 7,
+    // modes 4..7 from Grp1:0xBF), dispatch actions 3..18, and fall back in default:
+    // to 00451A50 per-icon shortcut keys (basic mode word14).
+    static constexpr std::array<uint32_t, 24> action_bits = {
+        0x00000001U, 0x00000002U, 0x00000004U, 0x00000010U, 0x00000020U,
+        0x00000040U, 0x00000080U, 0x00000100U, 0x00000200U, 0x00001000U,
+        0x00002000U, 0x00004000U, 0x00008000U, 0x00010000U, 0x00020000U,
+        0x00040000U, 0x00080000U, 0x00100000U, 0x00200000U, 0x00400000U,
+        0x00800000U, 0x01000000U, 0x02000000U, 0x40000000U,
+    };
+    static const std::array<std::vector<uint32_t>, 24> default_class_keys = {{
+        {1}, {2}, {4}, {5}, {6}, {14}, {15}, {13},
+        {32}, {38}, {40}, {37}, {39}, {49, 97}, {50, 98},
+        {51, 99}, {52, 100}, {53, 101}, {54, 102},
+        {55, 103}, {56, 104}, {57, 105}, {48, 96}, {9},
+    }};
+    static constexpr std::array<std::array<uint32_t, 24>, 4> builtin_tables = {{
+        // Mode 0 (004501A0 iStack_1f8): Up/Down/Tab switch group, Left/Right switch icon.
+        {1, 2, 0, 0, 0, 0, 0, 3, 4, 7, 8, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13},
+        // Mode 1 (004501A0 uStack_198): Up/Down switch icon, Left/Right/Tab switch group.
+        {1, 2, 0, 0, 0, 0, 0, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13},
+        // Mode 2 (004501A0 uStack_138): 2D grid (Up/Down rows, Left/Right cols).
+        {1, 2, 0, 0, 0, 0, 0, 3, 4, 11, 12, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13},
+        // Mode 3 (004501A0 uStack_d8): 2D grid transposed (Up/Down cols, Left/Right rows).
+        {1, 2, 0, 0, 0, 0, 0, 3, 4, 9, 10, 11, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13},
+    }};
+
+    for (auto& [id, processor] : icon_input_processors_) {
+        (void)id;
+        const bool configured = processor.mode == 0
+            ? bool(processor.basic_layout)
+            : !processor.layout.groups.empty();
+        if (!configured || processor.state[0] == 0U || processor.value_88 == 0U) {
+            continue;
+        }
+        const uint32_t modal = processor.mode == 0
+            ? processor.basic_layout->words[3] : processor.layout.words[3];
+        if (modal == 0U) continue;
+
+        const uint32_t key = icon_input_window_key(processor);
+        bool blocked_by_capture = false;
+        for (const auto& [owner, priority] : icon_input_capture_owners_) {
+            (void)owner;
+            if (priority > key) {
+                blocked_by_capture = true;
+                break;
+            }
+        }
+        if (blocked_by_capture || !input_capture_gate(key)) continue;
+
+        const uint32_t disabled_mask = processor.mode == 0
+            ? processor.basic_layout->words[5] : processor.layout.words[5];
+        const uint32_t nav_mode = (processor.mode == 0
+            ? processor.basic_layout->words[6] : processor.layout.words[6]) & 7U;
+        std::array<uint32_t, 24> action_table{};
+        if (nav_mode < 4U) {
+            action_table = builtin_tables[nav_mode];
+        } else if (const auto custom = grp1_bf_records_.find(nav_mode);
+                   custom != grp1_bf_records_.end()) {
+            action_table = custom->second;
+        }
+
+        // Poll only mapped keyboard/custom action bits (indices 5..23; mouse
+        // buttons 0..4 are handled by click_input / queue_icon_input_at) so
+        // unmapped digit/wheel descriptors are not stolen from BP scripts.
+        uint32_t polled_mask = 0U;
+        for (std::size_t idx = 5; idx < action_bits.size(); ++idx) {
+            const uint32_t bit = action_bits[idx];
+            if (action_table[idx] == 0U || (disabled_mask & bit) != 0U) {
+                continue;
+            }
+            const auto configured_class = input_classes_.find(bit);
+            const auto& descriptors = configured_class == input_classes_.end()
+                ? default_class_keys[idx] : configured_class->second;
+            for (const uint32_t d : descriptors) {
+                if (input_descriptor_result(d) != 0U) {
+                    polled_mask |= bit;
+                    break;
+                }
+            }
+        }
+
+        // 004501A0:340-351: select first matching non-disabled action in bit order.
+        uint32_t action = 0U;
+        for (std::size_t idx = 5; idx < action_bits.size(); ++idx) {
+            if ((action_bits[idx] & ~disabled_mask & polled_mask) != 0U) {
+                action = action_table[idx];
+                if (action == 0x13U) {
+                    action = ((input_descriptor(0x10U) & 0x8000U) != 0U) ? 7U : 8U;
+                }
+                break;
+            }
+        }
+
+        const std::size_t group_count = processor.mode == 0
+            ? processor.basic_layout->groups.size()
+            : processor.layout.groups.size();
+        const int32_t active_group =
+            processor.value_3c < group_count
+                ? static_cast<int32_t>(processor.value_3c)
+                : -1;
+        uint32_t selected_icon = 0xFFFFFFFFU;
+        int32_t icon_count = 0;
+        int32_t cols = 0;
+        int32_t rows = 0;
+        if (active_group >= 0) {
+            const std::size_t g = static_cast<std::size_t>(active_group);
+            if (processor.mode == 0) {
+                const auto& group = processor.basic_layout->groups[g];
+                selected_icon = group.words[2];
+                icon_count = static_cast<int32_t>(group.icons.size());
+                cols = icon_count;
+                rows = icon_count > 0 ? 1 : 0;
+            } else {
+                const auto& group = processor.layout.groups[g];
+                selected_icon = group.words[3];
+                icon_count = static_cast<int32_t>(group.icons.size());
+                const int32_t raw_cols = static_cast<int32_t>(group.words[1]);
+                cols = (raw_cols > 0 && raw_cols <= icon_count) ? raw_cols : icon_count;
+                rows = cols > 0 ? ((cols - 1 + icon_count) / cols) : 0;
+            }
+        }
+
+        const auto try_select_icon = [&](int32_t g_signed, int32_t i_signed) -> bool {
+            if (g_signed < 0 || static_cast<std::size_t>(g_signed) >= group_count ||
+                i_signed < 0) {
+                return false;
+            }
+            const std::size_t g = static_cast<std::size_t>(g_signed);
+            const std::size_t i = static_cast<std::size_t>(i_signed);
+            if (processor.mode == 0) {
+                auto& group = processor.basic_layout->groups[g];
+                if (i >= group.icons.size() || group.icons[i].words[0] == 0U ||
+                    group.words[2] == i) {
+                    return false;
+                }
+                const std::array<uint32_t, 3> select{
+                    0x10000002U, static_cast<uint32_t>(g), static_cast<uint32_t>(i)};
+                return dispatch_icon_input_property_array(processor, select);
+            }
+            auto& group = processor.layout.groups[g];
+            if (i >= group.icons.size() || !icon_accepts_input(group.icons[i]) ||
+                group.words[3] == i) {
+                return false;
+            }
+            const std::array<uint32_t, 3> select{
+                0x10000002U, static_cast<uint32_t>(g), static_cast<uint32_t>(i)};
+            return dispatch_icon_input_property_array(processor, select);
+        };
+        const auto try_select_group = [&](uint32_t new_g) -> bool {
+            if (new_g >= group_count) return false;
+            const std::array<uint32_t, 2> select_group{0x10000001U, new_g};
+            return dispatch_icon_input_property_array(processor, select_group);
+        };
+        const auto emit_move = [&](int32_t g_signed, int32_t i_signed, uint32_t delta) {
+            processor.events.push_back(
+                {0x10000004U,
+                 (static_cast<uint32_t>(g_signed) << 16U) |
+                     (static_cast<uint32_t>(i_signed) & 0xFFFFU),
+                 delta});
+        };
+        const auto emit_boundary = [&](int32_t g_signed, uint32_t sel, uint32_t delta) {
+            processor.events.push_back(
+                {0x10000005U,
+                 (static_cast<uint32_t>(g_signed) << 16U) | (sel & 0xFFFFU),
+                 delta});
+        };
+
+        switch (action) {
+            case 3U: {
+                // Action 3: Enter confirm (004501A0:403-411 -> 00453E30 + 00453F60(g, i, 0)).
+                if (active_group >= 0 && selected_icon != 0xFFFFFFFFU &&
+                    selected_icon < static_cast<uint32_t>(icon_count)) {
+                    const uint32_t g = static_cast<uint32_t>(active_group);
+                    const uint32_t target = (g << 16U) | selected_icon;
+                    if (processor.mode == 0) {
+                        const auto& icon = processor.basic_layout->groups[g].icons[selected_icon];
+                        processor.selected_group = active_group;
+                        processor.selected_icon = static_cast<int32_t>(selected_icon);
+                        processor.selected_state = 0;
+                        processor.state[0] = 0;
+                        processor.state[1] = g;
+                        processor.state[2] = selected_icon;
+                        processor.state[3] = 0;
+                        processor.state[4] = 0;
+                        processor.state[5] = 0;
+                        processor.events.push_back(
+                            {0x10000002U, target,
+                             icon.words[5] != 0xFFFFFFFFU ? 1U : 0U});
+                    } else {
+                        const auto& icon = processor.layout.groups[g].icons[selected_icon];
+                        if (icon.words[13] == 0U ||
+                            processor.layout.groups[g].words[3] != selected_icon) {
+                            processor.selected_group = active_group;
+                            processor.selected_icon = static_cast<int32_t>(selected_icon);
+                            processor.selected_state = 0;
+                            processor.state[1] = g;
+                            processor.state[2] = selected_icon;
+                            processor.state[3] = 0;
+                            processor.events.push_back({0x10000006U, target, 0U});
+                        }
+                    }
+                }
+                break;
+            }
+            case 4U: {
+                // Action 4: Space cancel (004501A0:412-418 -> vtable+0x30(-1, 0)).
+                processor.selected_group = -1;
+                processor.selected_icon = -1;
+                processor.selected_state = 0;
+                processor.state[1] = 0xFFFFFFFFU;
+                processor.state[2] = 0xFFFFFFFFU;
+                processor.state[3] = 0;
+                if (processor.mode == 0) {
+                    processor.state[0] = 0;
+                    processor.events.push_back({0x10000002U, 0xFFFFFFFFU, 0U});
+                } else {
+                    processor.events.push_back({0x10000006U, 0xFFFFFFFFU, 0U});
+                }
+                break;
+            }
+            case 5U: {
+                // Action 5: previous icon in active group, wrapping (004501A0:419-441).
+                if (active_group >= 0 && icon_count > 0) {
+                    int32_t cur = static_cast<int32_t>(selected_icon);
+                    for (int32_t step = 0; step < icon_count; ++step) {
+                        int32_t cand = cur - 1;
+                        if (cand < 0 || cand >= icon_count) cand = icon_count - 1;
+                        if (try_select_icon(active_group, cand)) {
+                            emit_move(active_group, cand, 0xFFFFFFFFU);
+                            break;
+                        }
+                        cur = cand;
+                    }
+                }
+                break;
+            }
+            case 6U: {
+                // Action 6: next icon in active group, wrapping (004501A0:442-459).
+                if (active_group >= 0 && icon_count > 0) {
+                    int32_t cur = static_cast<int32_t>(selected_icon);
+                    for (int32_t step = 0; step < icon_count; ++step) {
+                        int32_t cand = cur + 1;
+                        if (cand < 0 || cand >= icon_count) cand = 0;
+                        if (try_select_icon(active_group, cand)) {
+                            emit_move(active_group, cand, 1U);
+                            break;
+                        }
+                        cur = cand;
+                    }
+                }
+                break;
+            }
+            case 7U: {
+                // Action 7: previous group, wrapping (004501A0:460-479).
+                const int32_t gcount = static_cast<int32_t>(group_count);
+                int32_t cur = active_group;
+                for (int32_t step = 0; step < gcount; ++step) {
+                    int32_t cand = cur - 1;
+                    if (cand < 0 || cand >= gcount) cand = gcount - 1;
+                    if (try_select_group(static_cast<uint32_t>(cand))) {
+                        processor.events.push_back(
+                            {0x10000003U, static_cast<uint32_t>(cand), 0xFFFFFFFFU});
+                        break;
+                    }
+                    cur = cand;
+                }
+                break;
+            }
+            case 8U: {
+                // Action 8: next group, wrapping (004501A0:480-498).
+                const int32_t gcount = static_cast<int32_t>(group_count);
+                int32_t cur = active_group;
+                for (int32_t step = 0; step < gcount; ++step) {
+                    int32_t cand = cur + 1;
+                    if (cand < 0 || cand >= gcount) cand = 0;
+                    if (try_select_group(static_cast<uint32_t>(cand))) {
+                        processor.events.push_back(
+                            {0x10000003U, static_cast<uint32_t>(cand), 1U});
+                        break;
+                    }
+                    cur = cand;
+                }
+                break;
+            }
+            case 9U: {
+                // Action 9: previous column in current row, wrapping (004501A0:499-522).
+                if (active_group >= 0 && cols > 0) {
+                    int32_t cur = static_cast<int32_t>(selected_icon);
+                    for (int32_t step = 0; step < cols; ++step) {
+                        int32_t col = cur % cols;
+                        if (col < 1) col = cols;
+                        cur = cols * (cur / cols) + col - 1;
+                        if (try_select_icon(active_group, cur)) {
+                            emit_move(active_group, cur, 0xFFFFU);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case 10U: {
+                // Action 10: next column in current row, wrapping (004501A0:523-545).
+                if (active_group >= 0 && cols > 0) {
+                    int32_t cur = static_cast<int32_t>(selected_icon);
+                    for (int32_t step = 0; step < cols; ++step) {
+                        const int32_t col = cur % cols;
+                        const int32_t next_col = (col + 1 < cols) ? (col + 1) : 0;
+                        cur = cur + (next_col - col);
+                        if (try_select_icon(active_group, cur)) {
+                            emit_move(active_group, cur, 1U);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case 11U: {
+                // Action 11: previous row in current column, wrapping (004501A0:546-568).
+                if (active_group >= 0 && cols > 0 && rows > 0) {
+                    int32_t cur = static_cast<int32_t>(selected_icon);
+                    for (int32_t step = 0; step < rows; ++step) {
+                        int32_t row = cur / cols;
+                        if (row < 1) row = rows;
+                        cur = (row - 1) * cols + (cur % cols);
+                        if (try_select_icon(active_group, cur)) {
+                            emit_move(active_group, cur, 0xFFFF0000U);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case 12U: {
+                // Action 12: next row in current column, wrapping (004501A0:569-593).
+                if (active_group >= 0 && cols > 0 && rows > 0) {
+                    int32_t cur = static_cast<int32_t>(selected_icon);
+                    for (int32_t step = 0; step < rows; ++step) {
+                        const int32_t next_row = (cur / cols + 1 < rows) ? (cur / cols + 1) : 0;
+                        cur = next_row * cols + (cur % cols);
+                        if (try_select_icon(active_group, cur)) {
+                            emit_move(active_group, cur, 0x10000U);
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case 13U: {
+                // Action 13: previous icon, non-wrapping (004501A0:594-606).
+                if (active_group >= 0) {
+                    const int32_t cur = static_cast<int32_t>(selected_icon);
+                    if (cur > 0 && try_select_icon(active_group, cur - 1)) {
+                        emit_move(active_group, cur - 1, 0xFFFFFFFFU);
+                    } else {
+                        emit_boundary(active_group, selected_icon, 0xFFFFFFFFU);
+                    }
+                }
+                break;
+            }
+            case 14U: {
+                // Action 14: next icon, non-wrapping (004501A0:607-618).
+                if (active_group >= 0) {
+                    const int32_t cand = static_cast<int32_t>(selected_icon) + 1;
+                    if (try_select_icon(active_group, cand)) {
+                        emit_move(active_group, cand, 1U);
+                    } else {
+                        emit_boundary(active_group, selected_icon, 1U);
+                    }
+                }
+                break;
+            }
+            case 15U: {
+                // Action 15: previous column in row, non-wrapping (004501A0:619-636).
+                if (active_group >= 0 && cols > 0) {
+                    const int32_t cur = static_cast<int32_t>(selected_icon);
+                    const int32_t row = cur / cols;
+                    int32_t col = cur % cols;
+                    bool moved = false;
+                    while (col >= 1) {
+                        --col;
+                        const int32_t cand = row * cols + col;
+                        if (try_select_icon(active_group, cand)) {
+                            emit_move(active_group, cand, 0xFFFFU);
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if (!moved) emit_boundary(active_group, selected_icon, 0xFFFFU);
+                }
+                break;
+            }
+            case 16U: {
+                // Action 16: next column in row, non-wrapping (004501A0:637-657).
+                if (active_group >= 0 && cols > 0) {
+                    const int32_t cur = static_cast<int32_t>(selected_icon);
+                    const int32_t row = cur / cols;
+                    bool moved = false;
+                    for (int32_t col = cur % cols + 1; col < cols; ++col) {
+                        const int32_t cand = row * cols + col;
+                        if (try_select_icon(active_group, cand)) {
+                            emit_move(active_group, cand, 1U);
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if (!moved) emit_boundary(active_group, selected_icon, 1U);
+                }
+                break;
+            }
+            case 17U: {
+                // Action 17: previous row in column, non-wrapping (004501A0:658-675).
+                if (active_group >= 0 && cols > 0) {
+                    const int32_t cur = static_cast<int32_t>(selected_icon);
+                    const int32_t col = cur % cols;
+                    int32_t row = cur / cols;
+                    bool moved = false;
+                    while (row >= 1) {
+                        --row;
+                        const int32_t cand = row * cols + col;
+                        if (try_select_icon(active_group, cand)) {
+                            emit_move(active_group, cand, 0xFFFF0000U);
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if (!moved) emit_boundary(active_group, selected_icon, 0xFFFF0000U);
+                }
+                break;
+            }
+            case 18U: {
+                // Action 18: next row in column, non-wrapping (004501A0:676-697).
+                if (active_group >= 0 && cols > 0 && rows > 0) {
+                    const int32_t cur = static_cast<int32_t>(selected_icon);
+                    const int32_t col = cur % cols;
+                    bool moved = false;
+                    for (int32_t row = cur / cols + 1; row < rows; ++row) {
+                        const int32_t cand = row * cols + col;
+                        if (try_select_icon(active_group, cand)) {
+                            emit_move(active_group, cand, 0x10000U);
+                            moved = true;
+                            break;
+                        }
+                    }
+                    if (!moved) emit_boundary(active_group, selected_icon, 0x10000U);
+                }
+                break;
+            }
+            default: {
+                // 004501A0:698-704 -> 00451A50: basic mode per-icon shortcut keys (word14).
+                if (processor.mode == 0 && processor.basic_layout) {
+                    bool triggered = false;
+                    for (std::size_t g = 0; g < processor.basic_layout->groups.size() && !triggered; ++g) {
+                        const auto& group = processor.basic_layout->groups[g];
+                        for (std::size_t i = 0; i < group.icons.size(); ++i) {
+                            const auto& icon = group.icons[i];
+                            if (icon.words[0] == 0U) continue;
+                            const uint32_t raw_vk = icon.words[14];
+                            const uint32_t vk = raw_vk & 0x7FFFFFFFU;
+                            if (vk == 0U || vk >= 256U) continue;
+                            const bool repeat = (raw_vk & 0x80000000U) != 0U &&
+                                input_descriptor_repeat_ready(vk);
+                            const bool pressed = input_descriptor_result(vk) != 0U ||
+                                icon_polled_mask_has_vk(polled_mask, vk) != 0U;
+                            if (!pressed && !repeat) continue;
+                            const uint32_t packed =
+                                (static_cast<uint32_t>(g) << 16U) | static_cast<uint32_t>(i);
+                            processor.selected_group = static_cast<int32_t>(g);
+                            processor.selected_icon = static_cast<int32_t>(i);
+                            processor.selected_state = 0;
+                            processor.state[0] = 0;
+                            processor.state[1] = static_cast<uint32_t>(g);
+                            processor.state[2] = static_cast<uint32_t>(i);
+                            processor.state[3] = 0;
+                            processor.state[4] = 0;
+                            processor.state[5] = 0;
+                            processor.events.push_back(
+                                {0x10000002U, packed,
+                                 icon.words[5] != 0xFFFFFFFFU ? 1U : 0U});
+                            triggered = true;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
     }
 }
 

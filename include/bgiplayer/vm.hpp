@@ -1626,12 +1626,26 @@ public:
         const std::size_t byte_count =
             (static_cast<std::size_t>(length) + 7U) / 8U;
         FlagTable& table = flag_tables_[name];
+        if (table.bytes.empty()) {
+            if (const auto existing = char_maps_.find(name);
+                existing != char_maps_.end()) {
+                table.length = existing->second.bit_length;
+                table.bytes = existing->second.bits;
+            }
+        }
         std::vector<uint8_t> replacement(byte_count, 0);
         const std::size_t copied =
             std::min(replacement.size(), table.bytes.size());
         std::copy_n(table.bytes.begin(), copied, replacement.begin());
         table.bytes = std::move(replacement);
         table.length = length;
+        CharMapRecord& record = char_maps_[name];
+        record.bit_length = table.length;
+        record.bits = table.bytes;
+        if (std::find(char_map_order_.begin(), char_map_order_.end(), name) ==
+            char_map_order_.end()) {
+            char_map_order_.push_back(name);
+        }
         return true;
     }
     uint32_t set_flag(const std::string& name, uint32_t index,
@@ -1649,6 +1663,13 @@ public:
         uint8_t& value = table.bytes[index >> 3U];
         value = enabled ? static_cast<uint8_t>(value | mask)
                         : static_cast<uint8_t>(value & ~mask);
+        CharMapRecord& record = char_maps_[name];
+        record.bit_length = table.length;
+        if (record.bits.size() != table.bytes.size()) {
+            record.bits = table.bytes;
+        } else {
+            record.bits[index >> 3U] = value;
+        }
         return 0;
     }
     uint32_t set_flag_range(const std::string& name, uint32_t start,
@@ -1672,7 +1693,45 @@ public:
             value = enabled ? static_cast<uint8_t>(value | mask)
                             : static_cast<uint8_t>(value & ~mask);
         }
+        CharMapRecord& record = char_maps_[name];
+        record.bit_length = table.length;
+        record.bits = table.bytes;
         return 0;
+    }
+    uint32_t query_flag(const std::string& name, uint32_t index,
+                        uint32_t& out_value) const {
+        const uint8_t mask =
+            static_cast<uint8_t>(0x80U >> (index & 7U));
+        const std::size_t byte_index = index >> 3U;
+        if (const auto found = flag_tables_.find(name);
+            found != flag_tables_.end()) {
+            if (index >= found->second.length ||
+                byte_index >= found->second.bytes.size()) {
+                return 2;
+            }
+            out_value =
+                (found->second.bytes[byte_index] & mask) != 0 ? 1U : 0U;
+            return 0;
+        }
+        if (const auto found = char_maps_.find(name);
+            found != char_maps_.end()) {
+            if (index >= found->second.bit_length ||
+                byte_index >= found->second.bits.size()) {
+                return 2;
+            }
+            out_value =
+                (found->second.bits[byte_index] & mask) != 0 ? 1U : 0U;
+            return 0;
+        }
+        if (const auto found = input_query_tables_.find(name);
+            found != input_query_tables_.end()) {
+            if (byte_index >= found->second.size()) {
+                return 2;
+            }
+            out_value = (found->second[byte_index] & mask) != 0 ? 1U : 0U;
+            return 0;
+        }
+        return 1;
     }
     [[nodiscard]] const std::map<std::string, FlagTable>& flag_tables()
         const {
@@ -6952,6 +7011,7 @@ public:
         uint32_t height = 0;
         uint32_t format = 2;
         std::vector<uint8_t> rgba;
+        std::shared_ptr<GpuPixelStorage> raw_bgra_storage;
     };
     using PrimarySurfaceCaptureProvider =
         std::function<std::optional<PrimarySurfaceSnapshot>()>;
@@ -6996,6 +7056,15 @@ public:
         surface.format = format;
         surface.bytes_per_pixel = bitmap_bytes_per_pixel(format);
         surface.stride = surface.bytes_per_pixel * surface.width;
+        if (snapshot.raw_bgra_storage && format == 1U &&
+            snapshot.raw_bgra_storage->size() == pixel_count * 4U) {
+            surface.pixels.replace_gpu_storage(snapshot.raw_bgra_storage);
+            surface.rgba.replace_gpu_storage(
+                bgra_presentation_storage(surface.pixels.gpu_storage(),
+                                          pixel_count, false));
+            install_allocated_graphics_surface(type, std::move(surface));
+            return true;
+        }
         surface.rgba = std::move(snapshot.rgba);
         surface.pixels.assign(
             static_cast<std::size_t>(surface.stride) * surface.height,
@@ -7998,7 +8067,13 @@ public:
         PixelBuffer overlay_plane;
         PixelBuffer text_saved_plane; // original +1C0 snapshot used by 00430A00
         PixelBuffer composite_plane;
+        bool composite_dirty = true;
     };
+    void mark_window_composite_dirty(uint32_t window) {
+        if (auto found = window_objects_.find(window); found != window_objects_.end()) {
+            found->second.composite_dirty = true;
+        }
+    }
     struct WindowBitmapCommand {
         uint32_t bitmap = 0;
         int32_t x = 0;
@@ -8058,6 +8133,7 @@ public:
             layer,
             layer <= 1,
         });
+        object->second.composite_dirty = true;
         display_dirty_ = true;
         return 0;
     }
@@ -8143,6 +8219,7 @@ public:
         queued.insert(
             queued.end(), commands.begin(), commands.end());
         selection_icon_processors_[window] = std::move(processor);
+        object->second.composite_dirty = true;
         display_dirty_ = true;
         return 0;
     }
@@ -9068,8 +9145,12 @@ public:
         } else {
             // 004318F0 copies the window's owned +154 composite descriptor.
             // The host display/SDL backbuffer is not the source of this native.
-            if (!recompose_window_basic_planes(handle)) return false;
             auto& owned=window->second;
+            const uint32_t bpp = bitmap_bytes_per_pixel(owned.plane_format);
+            const size_t expected_composite =
+                static_cast<size_t>(owned.width) * owned.height * bpp;
+            if ((owned.composite_dirty || owned.composite_plane.size() != expected_composite) &&
+                !recompose_window_basic_planes(handle)) return false;
             const size_t bytes=static_cast<size_t>(owned.width)*owned.height*4U;
             if(owned.width && owned.height && (current_capture_format_==1U || current_capture_format_==2U) && owned.plane_format==2U &&
                 owned.composite_plane.size()==bytes && !retain_cpu_pixel_copies() && owned.composite_plane.offload()) {
@@ -9251,6 +9332,7 @@ public:
             return false;
         }
         window->second.isolated_composition = value;
+        window->second.composite_dirty = true;
         display_dirty_ = true;
         return true;
     }
@@ -9268,6 +9350,7 @@ public:
             return false;
         }
         window->second.compose_order = orders[mode];
+        window->second.composite_dirty = true;
         display_dirty_ = true;
         return true;
     }
@@ -9288,6 +9371,7 @@ public:
             return false;
         }
         window->second.field_16c = value;
+        window->second.composite_dirty = true;
         display_dirty_ = true;
         return true;
     }
@@ -9297,6 +9381,7 @@ public:
             return false;
         }
         window->second.field_18c = value;
+        window->second.composite_dirty = true;
         return true;
     }
     bool set_window_selection_columns(
@@ -9407,6 +9492,7 @@ public:
                 icon.depth, -1, 1U, 0U, 1U, written});
         }
         icon_layouts_[window] = std::move(layout);
+        owned.composite_dirty = true;
         display_dirty_ = true;
         return 0;
     }
@@ -9522,14 +9608,14 @@ public:
         uint32_t id = 0;
         uint32_t window = 0;
         uint32_t mode = 0;
-        uint32_t value_3c = 0;
+        uint32_t value_3c = 0xFFFFFFFFU;
         std::map<int32_t,IconMotion> motions;
         ExtendedIconInputLayout layout;
         std::optional<BasicIconInputLayout> basic_layout;
         std::vector<uint32_t> basic_group_values;
         std::deque<std::array<uint32_t, 3>> events;
         std::array<uint32_t, 6> state{};
-        uint32_t value_88 = 0;
+        uint32_t value_88 = 1;
         int32_t selected_group = -1;
         int32_t selected_icon = -1;
         uint32_t selected_state = 0;
@@ -9668,6 +9754,14 @@ public:
                     }
         }
         release_icon_processor_input(processor->second);
+        processor->second.pressed_icon.reset();
+        processor->second.pending_icon.reset();
+        processor->second.hovered_icon.reset();
+        processor->second.value_3c =
+            layout.words[2] < layout.groups.size()
+                ? layout.words[2]
+                : 0xFFFFFFFFU;
+        processor->second.value_88 = 1U;
         processor->second.basic_layout = std::move(layout);
         processor->second.basic_group_values = std::move(group_values);
         processor->second.state[0] = 1;
@@ -9690,7 +9784,215 @@ public:
             }
         }
         register_icon_processor_input(processor->second);
+        if (processor->second.basic_layout->words[3] != 0U &&
+            processor->second.value_3c < processor->second.basic_layout->groups.size() &&
+            processor->second.basic_layout->groups[processor->second.value_3c].words[3] != 0U) {
+            apply_icon_group_selection_layers(processor->second, processor->second.value_3c);
+        }
         return 0;
+    }
+    [[nodiscard]] int32_t basic_icon_bitmap(
+        const BasicIconInputGroupRecord& group,
+        std::size_t icon_index,
+        bool hovered,
+        bool include_selected) const {
+        if (icon_index >= group.icons.size()) {
+            return -1;
+        }
+        // Original 004515A0 + 00451970: base words[3], hover words[5], selected words[4].
+        // Ignore unallocated hover/selected IDs (e.g. zero-initialized words[5]) so
+        // missing alternate bitmaps never erase the live hit region.
+        const BasicIconInputIconRecord& icon = group.icons[icon_index];
+        int32_t bitmap = static_cast<int32_t>(icon.words[3]);
+        if (hovered && static_cast<int32_t>(icon.words[5]) != -1 &&
+            graphics_surfaces_.count(icon.words[5]) != 0) {
+            bitmap = static_cast<int32_t>(icon.words[5]);
+        }
+        if (include_selected &&
+            icon_index == group.words[2] &&
+            static_cast<int32_t>(icon.words[4]) != -1 &&
+            graphics_surfaces_.count(icon.words[4]) != 0) {
+            bitmap = static_cast<int32_t>(icon.words[4]);
+        }
+        return bitmap;
+    }
+    bool repaint_basic_icon(uint32_t window,
+                            const BasicIconInputIconRecord& icon,
+                            int32_t new_bitmap,
+                            int32_t old_bitmap) {
+        if (new_bitmap < 0 || old_bitmap < 0 || new_bitmap == old_bitmap) {
+            return false;
+        }
+        const uint32_t new_key = static_cast<uint32_t>(new_bitmap);
+        const uint32_t old_key = static_cast<uint32_t>(old_bitmap);
+        if (graphics_surfaces_.count(new_key) == 0 ||
+            graphics_surfaces_.count(old_key) == 0) {
+            return false;
+        }
+        const int32_t x = static_cast<int32_t>(icon.words[1]);
+        const int32_t y = static_cast<int32_t>(icon.words[2]);
+        // Original 00451970: erase old bitmap with mode 0x40 / opacity 1,
+        // then draw new bitmap with mode 0 / opacity 0 on the overlay plane.
+        (void)draw_window_plane(window, x, y, old_key, 0x40U, 1U, true);
+        (void)draw_window_plane(window, x, y, new_key, 0U, 0U, true);
+        display_dirty_ = true;
+        return true;
+    }
+    void apply_basic_icon_hover_layers(
+        IconInputProcessor& processor, std::optional<uint32_t> hovered) {
+        auto owned_window = window_objects_.find(processor.window);
+        if (owned_window == window_objects_.end()) {
+            return;
+        }
+        owned_window->second.image_layers[2].enabled = 0;
+        owned_window->second.image_layers[3].enabled = 0;
+        owned_window->second.composite_dirty = true;
+        if (!hovered || !processor.basic_layout) {
+            return;
+        }
+        const std::size_t group_index = *hovered >> 16U;
+        const std::size_t icon_index = *hovered & 0xFFFFU;
+        if (group_index >= processor.basic_layout->groups.size() ||
+            icon_index >= processor.basic_layout->groups[group_index].icons.size()) {
+            return;
+        }
+        const auto& words =
+            processor.basic_layout->groups[group_index].icons[icon_index].words;
+        // Original 00451390:69-91 installs hover decoration layers at image_layers[2..3].
+        for (uint32_t layer = 0; layer < 2U; ++layer) {
+            const std::size_t base = 7U + layer * 3U;
+            const uint32_t bitmap = words[base + 2U];
+            const auto surface = graphics_surfaces_.find(bitmap);
+            if (surface == graphics_surfaces_.end()) {
+                continue;
+            }
+            auto& image = owned_window->second.image_layers[2U + layer];
+            image.image = surface->second;
+            image.x = static_cast<int32_t>(words[base]);
+            image.y = static_cast<int32_t>(words[base + 1U]);
+            image.level = 0;
+            image.enabled = 1;
+        }
+    }
+    [[nodiscard]] std::optional<uint32_t> basic_icon_input_hit_at(
+        const IconInputProcessor& processor, int32_t x, int32_t y) const {
+        if (processor.mode != 0 || !processor.basic_layout ||
+            !icon_input_priority_hit(processor, x, y)) {
+            return std::nullopt;
+        }
+        const auto window = window_objects_.find(processor.window);
+        const int32_t window_x =
+            window == window_objects_.end() ? 0 : window->second.x;
+        const int32_t window_y =
+            window == window_objects_.end() ? 0 : window->second.y;
+        std::optional<std::size_t> best_group;
+        std::optional<std::size_t> best_icon;
+        uint32_t best_priority = 0;
+        uint32_t sequence = 0;
+        for (std::size_t group = 0;
+             group < processor.basic_layout->groups.size(); ++group) {
+            const BasicIconInputGroupRecord& record =
+                processor.basic_layout->groups[group];
+            for (std::size_t icon = 0; icon < record.icons.size(); ++icon) {
+                const BasicIconInputIconRecord& candidate = record.icons[icon];
+                const uint32_t priority = 0x8000U + sequence++;
+                if (candidate.words[0] == 0) {
+                    continue;
+                }
+                const bool hovered = processor.hovered_icon &&
+                    (*processor.hovered_icon >> 16U) == group &&
+                    (*processor.hovered_icon & 0xFFFFU) == icon;
+                const int32_t raw_bitmap =
+                    basic_icon_bitmap(record, icon, hovered, true);
+                if (raw_bitmap < 0) {
+                    continue;
+                }
+                const auto surface =
+                    graphics_surfaces_.find(static_cast<uint32_t>(raw_bitmap));
+                if (surface == graphics_surfaces_.end()) {
+                    continue;
+                }
+                const int32_t absolute_left = window_x + candidate.render_x;
+                const int32_t absolute_top = window_y + candidate.render_y;
+                const int32_t right =
+                    absolute_left + static_cast<int32_t>(surface->second.width);
+                const int32_t bottom =
+                    absolute_top + static_cast<int32_t>(surface->second.height);
+                if (x < absolute_left || x >= right ||
+                    y < absolute_top || y >= bottom) {
+                    continue;
+                }
+                if (!input_object_mask_hit(
+                        candidate.display_object_id,
+                        x - absolute_left, y - absolute_top,
+                        surface->second.width, surface->second.height)) {
+                    continue;
+                }
+                if (!best_group || priority >= best_priority) {
+                    best_group = group;
+                    best_icon = icon;
+                    best_priority = priority;
+                }
+            }
+        }
+        if (!best_group || !best_icon) {
+            return std::nullopt;
+        }
+        return (static_cast<uint32_t>(*best_group) << 16U) |
+               static_cast<uint32_t>(*best_icon);
+    }
+    void update_basic_icon_hover_at(int32_t x, int32_t y) {
+        for (auto& [id, processor] : icon_input_processors_) {
+            if (processor.mode != 0 || !processor.basic_layout ||
+                processor.state[0] == 0U) {
+                continue;
+            }
+            const auto hovered = basic_icon_input_hit_at(processor, x, y);
+            if (hovered == processor.hovered_icon) {
+                continue;
+            }
+            if (processor.hovered_icon) {
+                const std::size_t old_g = *processor.hovered_icon >> 16U;
+                const std::size_t old_i = *processor.hovered_icon & 0xFFFFU;
+                if (old_g < processor.basic_layout->groups.size() &&
+                    old_i < processor.basic_layout->groups[old_g].icons.size()) {
+                    const auto& group = processor.basic_layout->groups[old_g];
+                    const int32_t new_bmp =
+                        basic_icon_bitmap(group, old_i, false, true);
+                    const int32_t old_bmp =
+                        basic_icon_bitmap(group, old_i, true, true);
+                    repaint_basic_icon(
+                        processor.window, group.icons[old_i], new_bmp, old_bmp);
+                }
+            }
+            processor.hovered_icon = hovered;
+            if (hovered) {
+                const std::size_t new_g = *hovered >> 16U;
+                const std::size_t new_i = *hovered & 0xFFFFU;
+                if (new_g < processor.basic_layout->groups.size() &&
+                    new_i < processor.basic_layout->groups[new_g].icons.size()) {
+                    const auto& group = processor.basic_layout->groups[new_g];
+                    const int32_t new_bmp =
+                        basic_icon_bitmap(group, new_i, true, true);
+                    const int32_t old_bmp =
+                        basic_icon_bitmap(group, new_i, false, true);
+                    repaint_basic_icon(
+                        processor.window, group.icons[new_i], new_bmp, old_bmp);
+                }
+            }
+            apply_basic_icon_hover_layers(processor, hovered);
+            const uint32_t item = hovered.value_or(0xFFFFFFFFU);
+            const uint32_t alternate = hovered
+                ? processor.basic_layout->groups[item >> 16U]
+                      .icons[item & 0xFFFFU]
+                      .words[5]
+                : 0xFFFFFFFFU;
+            // Original 004501A0:162-175 -> 00450180 emits 0x10000002 on hover change.
+            processor.events.push_back(
+                {0x10000002U, item, alternate != 0xFFFFFFFFU ? 1U : 0U});
+            refresh_basic_icon_input_regions(id);
+            display_dirty_ = true;
+        }
     }
     void refresh_basic_icon_input_regions(uint32_t id) {
         auto processor = icon_input_processors_.find(id);
@@ -9720,12 +10022,14 @@ public:
                     static_cast<int32_t>(icon.words[1]);
                 icon.render_y =
                     static_cast<int32_t>(icon.words[2]);
-                uint32_t bitmap = icon.words[3];
-                if (icon_index == group.words[2] &&
-                    static_cast<int32_t>(icon.words[4]) != -1) {
-                    bitmap = icon.words[4];
-                }
-                const auto surface = graphics_surfaces_.find(bitmap);
+                const bool hovered = processor->second.hovered_icon &&
+                    (*processor->second.hovered_icon >> 16U) == group_index &&
+                    (*processor->second.hovered_icon & 0xFFFFU) == icon_index;
+                const int32_t raw_bitmap =
+                    basic_icon_bitmap(group, icon_index, hovered, true);
+                const auto surface = raw_bitmap >= 0
+                    ? graphics_surfaces_.find(static_cast<uint32_t>(raw_bitmap))
+                    : graphics_surfaces_.end();
                 const bool available =
                     icon.words[0] != 0 &&
                     surface != graphics_surfaces_.end();
@@ -9768,6 +10072,7 @@ public:
         if (owned_window != window_objects_.end()) {
             owned_window->second.image_layers[0].enabled = 0;
             owned_window->second.image_layers[1].enabled = 0;
+            owned_window->second.composite_dirty = true;
         }
         std::erase_if(
             commands,
@@ -9857,6 +10162,7 @@ public:
         object->second.field_18c = 1;
         object->second.overlay_level = 0;
         for (auto& image : object->second.image_layers) image.enabled = 0;
+        object->second.composite_dirty = true;
         auto& commands = window_bitmap_commands_[window];
         for (uint32_t group_index = 0; group_index < group_count;
              ++group_index) {
@@ -9931,6 +10237,21 @@ public:
         const auto processor = icon_input_processors_.find(id);
         if (processor == icon_input_processors_.end()) {
             return false;
+        }
+        // Original 004524B0 -> 00454010 -> 00451C00 -> 0044F660 does not call
+        // 00431990 (window recompose), and CDspObjWnd::Draw (00430040) only
+        // blits the cached +0x154 composite_plane. Materialize any pending
+        // pre-destruction composition now (matching eager 00452510->00431990)
+        // so removing the processor does not produce a 1-frame icon-less flash
+        // across scripts that yield between Grp0:0xB9 and Grp1:0xB8/0xBA.
+        if (const auto owned = window_objects_.find(processor->second.window);
+            owned != window_objects_.end()) {
+            const uint32_t bpp = bitmap_bytes_per_pixel(owned->second.plane_format);
+            const std::size_t expected =
+                static_cast<std::size_t>(owned->second.width) * owned->second.height * bpp;
+            if (owned->second.composite_dirty || owned->second.composite_plane.size() != expected) {
+                (void)recompose_window_basic_planes(processor->second.window);
+            }
         }
         release_icon_processor_input(processor->second);
         for (const IconInputGroupRecord& group :
@@ -10347,6 +10668,7 @@ public:
             owned->second.field_18c = 0;
             owned->second.overlay_level = 0;
             for (auto& image : owned->second.image_layers) image.enabled = 0;
+            owned->second.composite_dirty = true;
         }
         // 00452510 begins with virtual+34 (00454010 -> 00451C00):
         // unregister and delete the previous window-local display children.
@@ -10361,6 +10683,11 @@ public:
         processor->second.pressed_icon.reset();
         processor->second.pending_icon.reset();
         processor->second.hovered_icon.reset();
+        processor->second.value_3c =
+            layout.words[2] < layout.groups.size()
+                ? layout.words[2]
+                : 0xFFFFFFFFU;
+        processor->second.value_88 = layout.words[8] == 0U ? 1U : 0U;
         processor->second.layout = std::move(layout);
         refresh_icon_input_regions(id);
         // 00452510 constructs each child with word12 as its independent mask.
@@ -10376,6 +10703,11 @@ public:
                 }
             }
         register_icon_processor_input(processor->second);
+        if (processor->second.layout.words[3] != 0U &&
+            processor->second.value_3c < processor->second.layout.groups.size() &&
+            processor->second.layout.groups[processor->second.value_3c].words[5] != 0U) {
+            apply_icon_group_selection_layers(processor->second, processor->second.value_3c);
+        }
         if (debug_enabled()) icon_input_layout_history_.push_back(processor->second.layout);
         processor->second.state[0] = 1;
         return 0;
@@ -10404,6 +10736,7 @@ public:
         }
         icon.runtime_enabled = value;
         refresh_icon_input_regions(id);
+        mark_window_composite_dirty(processor->second.window);
         display_dirty_ = true;
         return 0;
     }
@@ -10647,6 +10980,7 @@ public:
     }
     void update_extended_icon_hover_at(int32_t x, int32_t y) {
         for (auto& [id, processor] : icon_input_processors_) {
+            if (processor.mode == 0) continue;
             const auto hovered = extended_icon_input_hit_at(processor,x,y);
             if (hovered == processor.hovered_icon) continue;
             // 004538C0 resets the old icon's inactive frame for flags1/8.
@@ -10669,14 +11003,17 @@ public:
                 : 0xFFFFFFFFU;
             processor.events.push_back({0x10000002U, item, alternate != 0xFFFFFFFFU ? 1U : 0U});
             refresh_icon_input_regions(id);
+            mark_window_composite_dirty(processor.window);
             display_dirty_ = true;
         }
     }
     bool queue_icon_input_at(int32_t x, int32_t y, bool pressed);
+    void service_icon_keyboard_input();
     void accept_extended_icon_input(IconInputProcessor& processor, uint32_t packed,
                                     int32_t x, int32_t y);
     void queue_icon_motion_at(int32_t x, int32_t y) {
         update_extended_icon_hover_at(x,y);
+        update_basic_icon_hover_at(x,y);
         const uint32_t packed =
             (static_cast<uint32_t>(y) << 16U) |
             (static_cast<uint32_t>(x) & 0xFFFFU);
@@ -10691,6 +11028,7 @@ public:
             (void)id;if(processor.mode==2)advance_icon_motions(processor,now_ms);
         }
         update_extended_icon_hover_at(pointer_x_,pointer_y_);
+        update_basic_icon_hover_at(pointer_x_,pointer_y_);
         bool changed = false;
         std::vector<uint32_t> changed_processors;
         for (auto& [id, processor] : icon_input_processors_) {
@@ -10843,6 +11181,10 @@ public:
         }
         for (const uint32_t id : changed_processors) {
             refresh_icon_input_regions(id);
+            if (const auto proc = icon_input_processors_.find(id);
+                proc != icon_input_processors_.end()) {
+                mark_window_composite_dirty(proc->second.window);
+            }
         }
         if (changed) {
             display_dirty_ = true;
@@ -12095,6 +12437,24 @@ public:
             }
             return processor.basic_layout->groups[group].words[6];
         };
+        const auto is_hovered_icon = [&](std::size_t group, std::size_t icon) {
+            return processor.hovered_icon &&
+                   (*processor.hovered_icon >> 16U) == group &&
+                   (*processor.hovered_icon & 0xFFFFU) == icon;
+        };
+        const auto repaint_basic_deselect = [&](std::size_t group, uint32_t old_sel) {
+            if (extended || !processor.basic_layout ||
+                group >= processor.basic_layout->groups.size() ||
+                old_sel == 0xFFFFFFFFU ||
+                old_sel >= processor.basic_layout->groups[group].icons.size()) {
+                return;
+            }
+            const auto& grp = processor.basic_layout->groups[group];
+            const bool hovered = is_hovered_icon(group, old_sel);
+            const int32_t new_bmp = basic_icon_bitmap(grp, old_sel, hovered, false);
+            const int32_t old_bmp = basic_icon_bitmap(grp, old_sel, hovered, true);
+            repaint_basic_icon(processor.window, grp.icons[old_sel], new_bmp, old_bmp);
+        };
         const auto clear_radio_group = [&](std::size_t selected_group) {
             const uint32_t radio = radio_group(selected_group);
             if (radio == 0xFFFFFFFFU) {
@@ -12103,6 +12463,8 @@ public:
             for (std::size_t group = 0; group < group_count(); ++group) {
                 if (group != selected_group &&
                     radio_group(group) == radio) {
+                    const uint32_t peer_old = static_cast<uint32_t>(selected_index(group));
+                    repaint_basic_deselect(group, peer_old);
                     set_selected_index(group, 0xFFFFFFFFU);
                 }
             }
@@ -12112,21 +12474,25 @@ public:
             if (!valid_group(group)) {
                 return false;
             }
+            const uint32_t old_selected = static_cast<uint32_t>(selected_index(group));
             if (raw_icon == 0xFFFFFFFFU) {
+                repaint_basic_deselect(group, old_selected);
                 set_selected_index(group, raw_icon);
                 processor.selected_icon = -1;
                 if (extended) {
                     refresh_icon_input_regions(processor.id);
+                    mark_window_composite_dirty(processor.window);
                 } else {
                     refresh_basic_icon_input_regions(processor.id);
                 }
+                display_dirty_ = true;
                 return true;
             }
             const std::size_t icon = raw_icon;
             if (!valid_icon(group, icon)) {
                 return false;
             }
-            if (static_cast<uint32_t>(selected_index(group)) == raw_icon) {
+            if (old_selected == raw_icon) {
                 return false;
             }
             if (extended &&
@@ -12142,7 +12508,15 @@ public:
                         .words[3]) == -1) {
                 return false;
             }
+            repaint_basic_deselect(group, old_selected);
             set_selected_index(group, raw_icon);
+            if (!extended) {
+                const auto& grp = processor.basic_layout->groups[group];
+                const bool hovered = is_hovered_icon(group, icon);
+                const int32_t new_bmp = basic_icon_bitmap(grp, icon, hovered, true);
+                const int32_t old_bmp = basic_icon_bitmap(grp, icon, hovered, false);
+                repaint_basic_icon(processor.window, grp.icons[icon], new_bmp, old_bmp);
+            }
             processor.value_3c = static_cast<uint32_t>(group);
             processor.selected_group = static_cast<int32_t>(group);
             processor.selected_icon = static_cast<int32_t>(icon);
@@ -12151,6 +12525,7 @@ public:
             clear_radio_group(group);
             if (extended) {
                 refresh_icon_input_regions(processor.id);
+                mark_window_composite_dirty(processor.window);
             } else {
                 refresh_basic_icon_input_regions(processor.id);
             }
@@ -12162,72 +12537,65 @@ public:
                 if (values.size() != 3U) {
                     return false;
                 }
+                // Original 00451E00:11-22 unpacks signed int16 group/icon from
+                // values[1] and invokes vtable+0x2c(group, icon, values[2])
+                // (00451BA0 basic / 00453F60 extended).
                 const uint32_t packed = values[1];
-                const uint32_t raw_group = packed >> 16U;
-                const uint32_t raw_icon = packed & 0xFFFFU;
+                const int32_t signed_group =
+                    static_cast<int16_t>(packed >> 16U);
+                const int32_t signed_icon =
+                    static_cast<int16_t>(packed & 0xFFFFU);
+                if (signed_group != -1 &&
+                    (signed_group < 0 ||
+                     static_cast<std::size_t>(signed_group) >= group_count())) {
+                    return false;
+                }
+                if (signed_icon != -1 &&
+                    (signed_group < 0 || signed_icon < 0 ||
+                     static_cast<std::size_t>(signed_icon) >=
+                         icon_count(static_cast<std::size_t>(signed_group)))) {
+                    return false;
+                }
+                processor.selected_group = signed_group;
+                processor.selected_icon = signed_icon;
+                processor.selected_state = values[2];
+                processor.state[1] = static_cast<uint32_t>(signed_group);
+                processor.state[2] = static_cast<uint32_t>(signed_icon);
+                processor.state[3] = values[2];
                 if (!extended) {
-                    std::optional<std::pair<std::size_t, std::size_t>>
-                        location;
-                    std::size_t flat = raw_group;
-                    for (std::size_t group = 0;
-                         group < group_count() && !location; ++group) {
-                        if (flat < icon_count(group)) {
-                            location = std::pair(group, flat);
-                        } else {
-                            flat -= icon_count(group);
-                        }
-                    }
-                    if (!location) {
-                        return false;
-                    }
-                    processor.selected_group =
-                        static_cast<int32_t>(location->first);
-                    processor.selected_icon =
-                        static_cast<int32_t>(location->second);
-                    processor.selected_state = raw_icon;
                     processor.state[0] = 0;
                     return true;
                 }
-                if (raw_group == 0xFFFFU && raw_icon == 0xFFFFU) {
-                    processor.selected_group = -1;
-                    processor.selected_icon = -1;
-                    processor.selected_state = values[2];
-                    if (values[2] != 0) {
+                uint32_t event_packed = 0xFFFFFFFFU;
+                if (signed_group != -1 && signed_icon != -1) {
+                    event_packed =
+                        (static_cast<uint32_t>(signed_group) << 16U) |
+                        (static_cast<uint32_t>(signed_icon) & 0xFFFFU);
+                    if (values[2] != 0U) {
+                        const auto& icon =
+                            processor.layout
+                                .groups[static_cast<std::size_t>(signed_group)]
+                                .icons[static_cast<std::size_t>(signed_icon)];
+                        const auto window =
+                            window_objects_.find(processor.window);
+                        const int32_t window_x =
+                            window == window_objects_.end() ? 0 : window->second.x;
+                        const int32_t window_y =
+                            window == window_objects_.end() ? 0 : window->second.y;
+                        const int32_t local_x =
+                            pointer_x_ - window_x - icon.render_x;
+                        const int32_t local_y =
+                            pointer_y_ - window_y - icon.render_y;
+                        processor.state[4] = static_cast<uint32_t>(local_x);
+                        processor.state[5] = static_cast<uint32_t>(local_y);
                         processor.events.push_back(
-                            {0x10000007U, 0xFFFFFFFFU,
-                             (static_cast<uint32_t>(pointer_y_) << 16U) |
-                                 (static_cast<uint32_t>(pointer_x_) &
-                                  0xFFFFU)});
+                            {0x10000007U, event_packed,
+                             (static_cast<uint32_t>(local_y) << 16U) |
+                                 (static_cast<uint32_t>(local_x) & 0xFFFFU)});
                     }
-                    processor.events.push_back(
-                        {0x10000006U, 0xFFFFFFFFU, values[2]});
-                    return true;
-                }
-                if (!valid_icon(raw_group, raw_icon)) {
-                    return false;
-                }
-                processor.selected_group =
-                    static_cast<int32_t>(raw_group);
-                processor.selected_icon =
-                    static_cast<int32_t>(raw_icon);
-                processor.selected_state = values[2];
-                const auto& icon =
-                    processor.layout.groups[raw_group].icons[raw_icon];
-                if (values[2] != 0) {
-                    const int32_t local_x = pointer_x_ - icon.render_x;
-                    const int32_t local_y = pointer_y_ - icon.render_y;
-                    processor.state[4] =
-                        static_cast<uint32_t>(local_x);
-                    processor.state[5] =
-                        static_cast<uint32_t>(local_y);
-                    processor.events.push_back(
-                        {0x10000007U, 0xFFFFFFFFU,
-                         (static_cast<uint32_t>(local_y) << 16U) |
-                             (static_cast<uint32_t>(local_x) &
-                              0xFFFFU)});
                 }
                 processor.events.push_back(
-                    {0x10000006U, packed, values[2]});
+                    {0x10000006U, event_packed, values[2]});
                 return true;
             }
             case 0x10000001U:
@@ -12278,21 +12646,28 @@ public:
                     if (field < 4U) {
                         record.words[8U + field] = value;
                         refresh_icon_input_regions(processor.id);
+                        mark_window_composite_dirty(processor.window);
                     } else if (field == 4U) {
                         record.words[6] = value;
+                        mark_window_composite_dirty(processor.window);
                     } else {
                         return false;
                     }
                 } else {
-                    auto& record =
-                        processor.basic_layout->groups[group]
-                            .icons[icon];
+                    auto& grp = processor.basic_layout->groups[group];
+                    auto& record = grp.icons[icon];
+                    const bool hovered = is_hovered_icon(group, icon);
+                    const int32_t old_bmp = basic_icon_bitmap(grp, icon, hovered, true);
                     switch (field) {
                         case 0: record.words[3] = value; break;
                         case 1: record.words[5] = value; break;
                         case 2: record.words[4] = value; break;
                         case 4: record.words[6] = value; break;
                         default: return false;
+                    }
+                    if (field <= 2U) {
+                        const int32_t new_bmp = basic_icon_bitmap(grp, icon, hovered, true);
+                        repaint_basic_icon(processor.window, record, new_bmp, old_bmp);
                     }
                     refresh_basic_icon_input_regions(processor.id);
                 }
@@ -12314,6 +12689,8 @@ public:
                         static_cast<int32_t>(record.words[3]);
                     record.render_depth = values[3];
                     refresh_icon_input_regions(processor.id);
+                    mark_window_composite_dirty(processor.window);
+                    display_dirty_ = true;
                 }
                 return true;
             case 0x10000006U:
@@ -12332,6 +12709,8 @@ public:
                     record.animation_frame = 0;
                     record.animation_deadline_ms = 0;
                     refresh_icon_input_regions(processor.id);
+                    mark_window_composite_dirty(processor.window);
+                    display_dirty_ = true;
                 }
                 return true;
             case 0x10000007U:
@@ -12349,6 +12728,8 @@ public:
                         static_cast<int32_t>(values[4]);
                     record.render_depth = values[5];
                     refresh_icon_input_regions(processor.id);
+                    mark_window_composite_dirty(processor.window);
+                    display_dirty_ = true;
                 }
                 return true;
             case 0x10000008U:
@@ -17764,7 +18145,9 @@ public:
         return last_input_query_name_;
     }
     void set_input_descriptor(uint32_t descriptor, uint32_t raw) {
-        const uint32_t previous = input_descriptor(descriptor);
+        const auto existing = input_descriptor_state_.find(descriptor);
+        const uint32_t previous =
+            existing == input_descriptor_state_.end() ? 0U : existing->second;
         input_descriptor_state_[descriptor] = raw;
         // Original WM_KEYDOWN: 004A6D14 / 140101866 clears the down
         // latch before registering another press when record+0x14 is set.
@@ -17773,12 +18156,24 @@ public:
             (raw & previous & 0x8000U) != 0;
         if (retrigger) {
             ++input_descriptor_event_values_[descriptor];
+            ++input_descriptor_press_counts_[descriptor];
         }
         if ((raw & 0x8000U) != 0 &&
             ((previous & 0x8000U) == 0 || retrigger)) {
             input_descriptor_active_[descriptor] = true;
             input_descriptor_consumed_[descriptor] = false;
         }
+    }
+    void notify_mouse_button_down(uint32_t descriptor) {
+        // Original 004A6730 -> 00479DF0 + 004A2F40(3, d, 0) + 00479230(d).
+        if (descriptor >= 256U) {
+            throw Error("mouse descriptor exceeds 255");
+        }
+        queue_input_descriptor_event(descriptor, 1);
+        input_descriptor_repeat_deadline_[descriptor] =
+            static_cast<uint32_t>(monotonic_ms()) + 500U;
+        ++sys0_counter_542e90_;
+        enqueue_system_event_record(3, descriptor);
     }
     // WM_KEYDOWN's latch is separate from GetAsyncKeyState's held bit.
     // PE32 00479230 / PE64 1400C5CE0 return true only for a new latch;
@@ -17794,6 +18189,9 @@ public:
             return false;
         }
         queue_input_descriptor_event(descriptor, 1);
+        // Original 00479230 stores monotonic_ms() + 500 (0x1F4) at record +0x10.
+        input_descriptor_repeat_deadline_[descriptor] =
+            static_cast<uint32_t>(monotonic_ms()) + 500U;
         // 00479DF0 / 1400C5180 precedes the type-3 record on this path.
         ++sys0_counter_542e90_;
         enqueue_system_event_record(3, descriptor);
@@ -17806,6 +18204,17 @@ public:
         }
         input_descriptor_active_[descriptor] = false;
         input_descriptor_consumed_[descriptor] = false;
+        input_descriptor_repeat_deadline_[descriptor] = 0;
+    }
+    [[nodiscard]] bool input_descriptor_repeat_ready(uint32_t descriptor) const {
+        if (descriptor >= 256U) return false;
+        const auto active = input_descriptor_active_.find(descriptor);
+        if (active == input_descriptor_active_.end() || !active->second) {
+            return false;
+        }
+        return static_cast<int32_t>(
+            static_cast<uint32_t>(monotonic_ms()) -
+            input_descriptor_repeat_deadline_[descriptor]) >= 0;
     }
     void set_input_descriptor_raw_state(uint32_t descriptor, uint32_t raw) {
         // Host sampling must not create another message edge or retrigger.
@@ -17834,9 +18243,24 @@ public:
         return std::exchange(input_descriptor_retrigger_[descriptor], value);
     }
     [[nodiscard]] uint32_t input_descriptor(uint32_t descriptor) const {
-        const auto found = input_descriptor_state_.find(descriptor);
-        return found == input_descriptor_state_.end() ? 0U
-                                                       : found->second;
+        const auto raw_at = [this](uint32_t key) -> uint32_t {
+            const auto found = input_descriptor_state_.find(key);
+            return found == input_descriptor_state_.end() ? 0U : found->second;
+        };
+        // Original 00478BF0 / PE64 1400C5DC0: when Sys0:0x1E (0049A990) is 1,
+        // left button queries OR left|right, and right button queries return 0.
+        if (sys0_input_state_589a30_ == 1U) {
+            if (descriptor == 1U) return raw_at(1U) | raw_at(2U);
+            if (descriptor == 2U) return 0U;
+        }
+        return raw_at(descriptor);
+    }
+    [[nodiscard]] uint32_t input_descriptor_press_count(
+        uint32_t descriptor) const {
+        // Original 00479430 / PE64 1400C5590: cumulative press counter (+0x0C).
+        return descriptor < input_descriptor_press_counts_.size()
+            ? input_descriptor_press_counts_[descriptor]
+            : 0U;
     }
     [[nodiscard]] uint32_t descriptor_state_for_mask(
         uint32_t mask) const {
@@ -17854,26 +18278,37 @@ public:
             0x00080000U, 0x00100000U, 0x00200000U, 0x00400000U,
             0x00800000U, 0x01000000U, 0x02000000U, 0x40000000U,
         };
+        // Original PE32 00479840 / PE64 1400C6480: sum record+0x0C across every
+        // descriptor in every enabled input class table.
         uint32_t result = 0;
         for (std::size_t index = 0; index < masks.size(); ++index) {
             if ((mask & masks[index]) == 0) {
                 continue;
             }
-            for (const uint32_t descriptor : tables[index]) {
-                result = input_descriptor(descriptor);
+            const auto configured = input_classes_.find(masks[index]);
+            const auto& descriptors = configured == input_classes_.end()
+                ? tables[index] : configured->second;
+            for (const uint32_t descriptor : descriptors) {
+                result += input_descriptor_press_count(descriptor);
             }
         }
         return result;
     }
     void clear_input_state() {
-        input_descriptor_state_.clear();
+        // Original PE32 004791B0 / PE64 1400C5D90: clear latch/pending/deadline
+        // records (+0x00/+0x04/+0x08/+0x10), preserving live held-key state
+        // (GetAsyncKeyState), cumulative press counts (+0x0C), and retrigger (+0x14).
         input_descriptor_event_values_.clear();
         input_descriptor_active_.clear();
         input_descriptor_consumed_.clear();
+        input_descriptor_repeat_deadline_.fill(0);
     }
     void queue_input_descriptor_event(uint32_t descriptor,
                                       uint32_t value) {
         input_descriptor_event_values_[descriptor] += value;
+        if (descriptor < input_descriptor_press_counts_.size()) {
+            input_descriptor_press_counts_[descriptor] += value;
+        }
         input_descriptor_active_[descriptor] = true;
         input_descriptor_consumed_[descriptor] = false;
     }
@@ -17888,17 +18323,28 @@ public:
             input_descriptor_consumed_[descriptor] = false;
         }
         if (descriptor >= 0xC1U && descriptor <= 0xD7U) {
-            static const std::map<uint32_t, std::vector<uint32_t>> groups = {
-                {0xC1, {13}},
-                {0xC2, {32}},
-                {0xC3, {38, 14}},
-                {0xC4, {40, 15}},
-            };
+            // Original 00479300: 0xC1 reads DAT_0052A610 (Sys0:1B 0x100),
+            // 0xC2 reads DAT_0052A5B0 (Sys0:1B 0x200), 0xC3/0xC4 are fixed.
+            static const std::vector<uint32_t> default_c1 = {13};
+            static const std::vector<uint32_t> default_c2 = {32};
+            static const std::vector<uint32_t> default_c3 = {38, 14};
+            static const std::vector<uint32_t> default_c4 = {40, 15};
+            const std::vector<uint32_t>* children = nullptr;
+            if (descriptor == 0xC1U) {
+                const auto found = input_classes_.find(0x100U);
+                children = found == input_classes_.end() ? &default_c1 : &found->second;
+            } else if (descriptor == 0xC2U) {
+                const auto found = input_classes_.find(0x200U);
+                children = found == input_classes_.end() ? &default_c2 : &found->second;
+            } else if (descriptor == 0xC3U) {
+                children = &default_c3;
+            } else if (descriptor == 0xC4U) {
+                children = &default_c4;
+            }
             uint32_t high = 0;
             uint32_t total = 0;
-            const auto found = groups.find(descriptor);
-            if (found != groups.end()) {
-                for (const uint32_t child : found->second) {
+            if (children != nullptr) {
+                for (const uint32_t child : *children) {
                     const uint32_t value =
                         input_descriptor_result(child);
                     high |= value & 0x80000000U;
@@ -20077,6 +20523,8 @@ public:
         int32_t start_y = 0;
         int32_t delta_x = 0;
         int32_t delta_y = 0;
+        int32_t current_x = 0;
+        int32_t current_y = 0;
         uint32_t curve = 0;
         uint32_t frame_index = 0;
         uint32_t frame_count = 0;
@@ -20087,6 +20535,24 @@ public:
         uint32_t stop_outside = 0;
         bool active = false;
     };
+    [[nodiscard]] static int32_t interpolate_pointer_motion_axis(
+        int32_t delta, uint32_t curve, uint32_t frame_index, uint32_t frame_count) {
+        if (frame_count == 0U) {
+            return delta;
+        }
+        // Original PE32 0049A400: linear fixed-point (curve != 1) or cosine ease-in-out (curve == 1).
+        if (curve != 1U) {
+            const uint32_t step = (frame_index << 16U) / frame_count;
+            return static_cast<int32_t>(step * static_cast<uint32_t>(delta)) >> 16;
+        }
+        const uint32_t angle = 0xB400U - (frame_index * 0xB400U) / frame_count;
+        const double radians =
+            (static_cast<double>(static_cast<int32_t>(angle)) * 3.141592653589793) / 46080.0;
+        const int32_t factor =
+            static_cast<int32_t>((std::cos(radians) + 1.0) * 32768.0);
+        return static_cast<int32_t>(
+            static_cast<uint32_t>(factor) * static_cast<uint32_t>(delta)) >> 16;
+    }
     bool start_pointer_motion(int32_t target_x, int32_t target_y,
                               uint32_t curve, uint32_t duration,
                               uint32_t rate, uint32_t stop_outside,
@@ -20099,6 +20565,8 @@ public:
         const uint32_t frame_count = raw_frames + (raw_frames == 0 ? 1U : 0U);
         pointer_motion_.start_x = start_x;
         pointer_motion_.start_y = start_y;
+        pointer_motion_.current_x = start_x;
+        pointer_motion_.current_y = start_y;
         pointer_motion_.delta_x =
             static_cast<int32_t>(static_cast<uint32_t>(target_x) -
                                  static_cast<uint32_t>(start_x));
@@ -20116,6 +20584,66 @@ public:
         pointer_motion_.stop_outside = stop_outside;
         pointer_motion_.active = true;
         return true;
+    }
+    std::optional<std::pair<int32_t, int32_t>> advance_pointer_motion(
+        uint32_t now_ms, bool window_active = true,
+        int32_t tolerance_x = 1, int32_t tolerance_y = 1) {
+        if (!pointer_motion_.active) {
+            return std::nullopt;
+        }
+        // Original 0049A470:23-26 cancels interpolation when the window is inactive/minimized.
+        if (window_minimized_ || !window_active) {
+            pointer_motion_.active = false;
+            return std::nullopt;
+        }
+        const int32_t tol_x = std::max<int32_t>(tolerance_x, 1);
+        const int32_t tol_y = std::max<int32_t>(tolerance_y, 1);
+        std::optional<std::pair<int32_t, int32_t>> moved;
+        while (pointer_motion_.active &&
+               static_cast<int32_t>(now_ms - pointer_motion_.next_frame_time) >= 0) {
+            const auto [cur_x, cur_y] = pointer_position();
+            if (pointer_motion_.stop_outside != 0U) {
+                const int32_t dx = cur_x - pointer_motion_.current_x;
+                const int32_t dy = cur_y - pointer_motion_.current_y;
+                if (dx < -tol_x || dx > tol_x || dy < -tol_y || dy > tol_y) {
+                    pointer_motion_.active = false;
+                    break;
+                }
+            }
+            const uint32_t prev_index = pointer_motion_.frame_index;
+            const uint32_t next_index = prev_index + 1U;
+            pointer_motion_.frame_index = next_index;
+            if (next_index < pointer_motion_.frame_count) {
+                pointer_motion_.current_x = pointer_motion_.start_x +
+                    interpolate_pointer_motion_axis(
+                        pointer_motion_.delta_x, pointer_motion_.curve,
+                        next_index, pointer_motion_.frame_count);
+                pointer_motion_.current_y = pointer_motion_.start_y +
+                    interpolate_pointer_motion_axis(
+                        pointer_motion_.delta_y, pointer_motion_.curve,
+                        next_index, pointer_motion_.frame_count);
+                const uint32_t scaled = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(prev_index + 2U) *
+                     static_cast<uint64_t>(pointer_motion_.duration)) &
+                    0xFFFFFFFFULL);
+                pointer_motion_.next_frame_time =
+                    pointer_motion_.start_time + scaled / pointer_motion_.frame_count;
+            } else {
+                pointer_motion_.current_x =
+                    static_cast<int32_t>(static_cast<uint32_t>(pointer_motion_.start_x) +
+                                         static_cast<uint32_t>(pointer_motion_.delta_x));
+                pointer_motion_.current_y =
+                    static_cast<int32_t>(static_cast<uint32_t>(pointer_motion_.start_y) +
+                                         static_cast<uint32_t>(pointer_motion_.delta_y));
+                pointer_motion_.active = false;
+            }
+            set_pointer_position(pointer_motion_.current_x, pointer_motion_.current_y);
+            control_pointer_motion(pointer_motion_.current_x, pointer_motion_.current_y);
+            queue_icon_motion_at(pointer_motion_.current_x, pointer_motion_.current_y);
+            moved = std::pair<int32_t, int32_t>{
+                pointer_motion_.current_x, pointer_motion_.current_y};
+        }
+        return moved;
     }
     [[nodiscard]] const PointerMotionState& pointer_motion() const {
         return pointer_motion_;
@@ -20379,16 +20907,13 @@ public:
                 map_order.insert(map_order.begin(), parsed.key);
             } else {
                 CharMapRecord& record = existing->second;
-                const std::size_t previous_bytes = record.bits.size();
                 record.bit_length =
                     std::max(record.bit_length, parsed.bit_length);
                 record.bits.resize(
                     (static_cast<std::size_t>(record.bit_length) + 7U) /
                         8U,
                     0);
-                const std::size_t overlap =
-                    std::min(parsed.bits.size(), previous_bytes);
-                for (std::size_t byte = 0; byte < overlap; ++byte) {
+                for (std::size_t byte = 0; byte < parsed.bits.size(); ++byte) {
                     record.bits[byte] = static_cast<uint8_t>(
                         record.bits[byte] | parsed.bits[byte]);
                 }
@@ -20408,6 +20933,14 @@ public:
         std::copy_n(metadata.begin(), *metadata_length, memory_.frame().begin());
         gdb_character_data_ = strings;
         char_map_order_ = std::move(map_order);
+        if (replace_character_maps) {
+            flag_tables_.clear();
+        }
+        for (const auto& [key, record] : char_maps_) {
+            FlagTable& table = flag_tables_[key];
+            table.length = record.bit_length;
+            table.bytes = record.bits;
+        }
         if (metadata_destination != 0) {
             memory_.write_bytes(
                 metadata_destination, metadata, base);
@@ -21217,6 +21750,8 @@ private:
         {"", std::vector<uint8_t>(512, 0)}};
     std::string last_input_query_name_;
     std::array<uint32_t, 256> input_descriptor_retrigger_{};
+    std::array<uint32_t, 256> input_descriptor_press_counts_{};
+    std::array<uint32_t, 256> input_descriptor_repeat_deadline_{};
     std::map<uint32_t, uint32_t> input_descriptor_state_;
     std::map<uint32_t, uint32_t> input_descriptor_event_values_;
     std::map<uint32_t, bool> input_descriptor_active_;

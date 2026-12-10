@@ -68,6 +68,7 @@ uint32_t VM::append_window_bitmap_records(
             written,
         });
     }
+    object->second.composite_dirty = true;
     display_dirty_ = true;
     return 0;
 }
@@ -113,6 +114,7 @@ uint32_t VM::fill_window_background(uint32_t window, uint32_t color) {
     value.background_fill_color = color;
     value.background_bitmap = -1;
     value.background_active = false;
+    value.composite_dirty = true;
     display_dirty_ = true;
     return 0;
 }
@@ -129,6 +131,7 @@ bool VM::reset_window_composition(uint32_t window) {
     selection_icon_processors_.erase(window);
     (void)set_window_text_direction(
         window, object->second.text_boundary_mode_398);
+    object->second.composite_dirty = true;
     display_dirty_ = true;
     return true;
 }

@@ -10,8 +10,8 @@
 namespace bgiplayer::exact_pixel_detail {
 namespace {
 class ExactMetalBufferPool {
-    static constexpr size_t kMaxBuffers=8;
-    static constexpr size_t kMaxTotalBytes=64U*1024U*1024U;
+    static constexpr size_t kMaxBuffers=16;
+    static constexpr size_t kMaxTotalBytes=96U*1024U*1024U;
     std::mutex mutex_;
     std::vector<id<MTLBuffer>> buffers_;
     size_t total_bytes_=0;
@@ -23,17 +23,27 @@ public:
     }
     id<MTLBuffer> acquire(id<MTLDevice> device,size_t bytes) {
         if(bytes>=4096) {
+            const size_t max_fit=std::max(bytes*2,bytes+262144U);
             std::lock_guard lock(mutex_);
+            size_t best=buffers_.size();
+            size_t best_len=SIZE_MAX;
             for(size_t i=buffers_.size();i>0;--i) {
                 id<MTLBuffer> b=buffers_[i-1];
-                if(b.device==device && [b length]==bytes) {
-                    buffers_.erase(buffers_.begin()+static_cast<std::ptrdiff_t>(i-1));
-                    total_bytes_-=bytes;
-                    return b;
+                const size_t len=[b length];
+                if(b.device==device && len>=bytes && len<=max_fit && len<best_len) {
+                    best=i-1;best_len=len;
+                    if(len==bytes)break;
                 }
             }
+            if(best<buffers_.size()) {
+                id<MTLBuffer> b=buffers_[best];
+                buffers_.erase(buffers_.begin()+static_cast<std::ptrdiff_t>(best));
+                total_bytes_-=best_len;
+                return b;
+            }
         }
-        return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        const size_t alloc_bytes=bytes>=65536U?((bytes+262143U)&~size_t(262143U)):bytes;
+        return [device newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
     }
     void recycle(id<MTLBuffer> buffer) {
         if(!buffer)return;

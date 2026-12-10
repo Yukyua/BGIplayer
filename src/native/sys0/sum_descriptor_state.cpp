@@ -18,7 +18,7 @@ NativeSignal sys0_sum_descriptor_state(VM& vm, Thread& thread) {
         if (descriptor == 0) {
             break;
         }
-        total += vm.input_descriptor(descriptor);
+        total += vm.input_descriptor_press_count(descriptor);
     }
     thread.stack.push(total);
     return NativeSignal::Continue;

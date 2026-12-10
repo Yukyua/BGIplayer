@@ -67,6 +67,15 @@ bool VM::compose_background_f_at(uint32_t destination, const DisplayBitmapDraw& 
         return fail("BackF destination bitmap is missing or cannot be materialized");
     const auto exact_pixels = [&](GraphicsSurface& output,ExactPixelOperation operation,
                                   GraphicsSurface* source=nullptr,uint32_t source_offset=0,uint32_t color=0) {
+        if(!retain_cpu_pixel_copies() && operation==ExactPixelOperation::Fill &&
+                output.bytes_per_pixel==4U &&
+                output.stride==uint64_t(output.width)*4U &&
+                output.pixels.size()==uint64_t(output.stride)*output.height) {
+            if(auto filled=store_host_filled_pixels(output.pixels.size(),color)) {
+                output.pixels.replace_gpu_storage(std::move(filled));
+                return true;
+            }
+        }
         if(!exact_pixels_worthwhile(output.width,output.height,bool(output.pixels.gpu_storage())) ||
                 (source==&output && operation==ExactPixelOperation::RawCopy))return false;
         const auto read_view=[](const PixelBuffer& bytes) {

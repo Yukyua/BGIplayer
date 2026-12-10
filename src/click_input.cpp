@@ -145,7 +145,7 @@ bool ClickInput::button(uint64_t now_ms, uint32_t descriptor, bool down,
     }
     vm_.enqueue_system_pointer_record(x, y, down);
     const bool control_hit = descriptor == 1 && vm_.control_pointer_button(x, y, down);
-    const bool hit = control_hit || vm_.queue_icon_input_at(x, y, down);
+    const bool hit = control_hit || (descriptor == 1 && vm_.queue_icon_input_at(x, y, down));
     record(now_ms, source, descriptor, down, x, y);
     return hit;
 }
